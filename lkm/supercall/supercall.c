@@ -66,7 +66,7 @@ static long kp_supercall_handler(const struct pt_regs *regs)
 	long ver_xx_cmd = KP_REGS(regs)[1];
 	long cmd = ver_xx_cmd & 0xFFFF;
 	if (cmd < SUPERCALL_HELLO || cmd > SUPERCALL_MAX) {
-		logkd("bad supercall cmd 0x%lx\n", cmd);
+		logkw("bad supercall cmd 0x%lx\n", cmd);
 		return kp_orig_truncate ? kp_orig_truncate(regs) : -EINVAL;
 	}
 

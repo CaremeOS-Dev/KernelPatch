@@ -142,7 +142,7 @@ static int sig_block_matches_digest(struct file *fp, loff_t *pos, loff_t block_e
 		return 0;
 
 	if (cert_len == 0 || cert_len > APK_CERT_MAX_LENGTH || (u64)cert_len > (u64)(certificates_end - *pos)) {
-		logkd("apk cert length invalid: %u\n", cert_len);
+		logkw("apk cert length invalid: %u\n", cert_len);
 		return 0;
 	}
 
@@ -226,7 +226,7 @@ static int apk_matches_digest(const char *path, const u8 *expected)
 
 	fp = filp_open(path, O_RDONLY | O_NOFOLLOW, 0);
 	if (IS_ERR(fp)) {
-		logkd("apk open failed %s: %ld\n", path, PTR_ERR(fp));
+		logkw("apk open failed %s: %ld\n", path, PTR_ERR(fp));
 		return 0;
 	}
 
@@ -327,17 +327,17 @@ static int apk_matches_digest(const char *path, const u8 *expected)
 	/* only a lone, valid v2 signature is trusted; v1/v3/v3.1 verification
 	 * parsing above is kept for diagnostics but does not grant trust */
 	if (apk_has_v1_signature(fp, (loff_t)cd_offset, eocd_offset)) {
-		logkd("apk unexpected v1 (JAR) signature scheme\n");
+		logkw("apk unexpected v1 (JAR) signature scheme\n");
 		goto out;
 	}
 
 	if (v3_blocks || v31_blocks) {
-		logkd("apk unexpected v3/v3.1 signature scheme alongside v2\n");
+		logkw("apk unexpected v3/v3.1 signature scheme alongside v2\n");
 		goto out;
 	}
 
 	if (!v2_valid) {
-		logkd("apk sig invalid: v2=%d/%d v3=%d/%d v31=%d/%d\n",
+		logkw("apk sig invalid: v2=%d/%d v3=%d/%d v31=%d/%d\n",
 		      v2_valid, v2_blocks, v3_valid, v3_blocks, v31_valid, v31_blocks);
 		goto out;
 	}
