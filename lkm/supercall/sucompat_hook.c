@@ -27,7 +27,11 @@
 #include "../manager/manager.h"
 #include <hook.h>
 
-#define KP_EXECVE_NR __NR_execve /* 221 on arm64 */
+/* Symbolic, not a literal: <linux/unistd.h> pulls the arch table, so this is 221 on
+ * arm64 and 11 on arm32. Verified for the armv7 build by compiling a probe --
+ * (0 + 11) -- because getting this wrong hooks an unrelated syscall, which is exactly
+ * the mistake the supercall slot made with arm32 loop 45 (sys_brk). */
+#define KP_EXECVE_NR __NR_execve
 #define KP_SH_PATH SH_PATH       /* /system/bin/sh */
 
 static kp_syscall_fn_t kp_orig_execve;
