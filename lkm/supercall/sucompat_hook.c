@@ -311,7 +311,16 @@ int kp_sucompat_hook_init(void)
 
 	rc = kp_hook_getname_flags();
 	if (rc)
-		logkfd("sucompat: getname_flags hook failed: %d\n", rc);
+		/*
+		 * logkw, not logkfd: this is the path-probe hook, i.e. the part that answers
+		 * "which su" with ENOENT for untrusted uids. It is allowed to fail without
+		 * failing the load -- the execve hook above already gives working su -- but a
+		 * silent failure would show up later as "the probe does not work" with nothing
+		 * in the log. On arm32 this hook is also the one that goes through the
+		 * instruction relocator on getname_flags, so it is the most likely to differ
+		 * from arm64.
+		 */
+		logkw("sucompat: getname_flags hook FAILED: %d (su still works, path probe does not)\n", rc);
 	else
 		logki("sucompat: getname_flags hook installed\n");
 	return 0;
