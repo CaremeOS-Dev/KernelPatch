@@ -44,7 +44,19 @@ static long kp_supercall_handler(const struct pt_regs *regs)
 	/* The manager may grant/revoke allowlist entries; an already-allowed uid
 	 * may use the SU supercalls. Anything else is a plain truncate() call. */
 	if (!kp_is_manager_uid(uid) && !kp_is_su_allow_uid(uid)) {
-		logkd("supercall: uid %u not authorized (manager?%d allow?%d)\n", uid,
+		/*
+		 * logkw, not logkd: this line is the ONLY way to tell the two meanings of
+		 * the -ENOSYS a caller sees apart. When an unauthorised uid arrives the
+		 * handler passes the call through to the original syscall, and on the slot
+		 * armv7 uses (pkey_mprotect -> sys_ni_syscall) that answers -ENOSYS --
+		 * identical to "no hook installed at all". On the device dmesg is a stub,
+		 * so a message that is compiled out (logkd -> pr_debug) leaves the two
+		 * cases indistinguishable.
+		 *
+		 * Safe at pr_info: the hook sits on a syscall slot nothing calls, so this
+		 * only fires when something deliberately probes the supercall channel.
+		 */
+		logkw("supercall: uid %u not authorized (manager?%d allow?%d)\n", uid,
 		      kp_is_manager_uid(uid), kp_is_su_allow_uid(uid));
 		if (kp_orig_truncate)
 			return kp_orig_truncate(regs);
