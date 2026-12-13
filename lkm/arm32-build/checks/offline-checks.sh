@@ -47,6 +47,10 @@ echo "=== check-tooling contracts ==="
 run "validator exit status tracks its verdict" bash "$P/z12-lkm/exit-status-check.sh"
 
 echo
+echo "=== documentation vs artefacts ==="
+run "README hashes match the delivered files" bash "$P/z12-lkm/docs-consistency.sh"
+
+echo
 echo "=== device script sanity ==="
 if sh -n "$D/z12-selfcheck.sh" 2>/dev/null; then
     pass=$((pass + 1)); echo "  PASS  z12-selfcheck.sh syntax"
