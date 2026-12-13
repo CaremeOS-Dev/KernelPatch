@@ -27,8 +27,14 @@ __attribute__((section(KP_LKM_SYMNAMES_SECTION), used, aligned(1)))
 const char kp_resolved_symbol_names[] =
 	/* syscall hijack: no table, no supercall channel */
 	"R:sys_call_table\0"
-	/* memory patching: the armv7 backend cannot write anything without this */
-	"R:set_memory_rw\0"
+	/*
+	 * armv7 page-table walking: the L1 table is reached through TTBR0 plus the linear
+	 * offset, and the offset needs the runtime PHYS_OFFSET (CONFIG_ARM_PATCH_PHYS_VIRT).
+	 * Without this variable the patch backend cannot locate the page table at all.
+	 */
+	"R:__pv_phys_pfn_offset\0"
+	/* memory patching: kept for the arm64 path and as a diagnostic */
+	"O:set_memory_rw\0"
 	/* hook runtime allocator: kp_hook_runtime_init() fails without it */
 	"R:module_alloc\0"
 	"O:set_memory_ro\0"
