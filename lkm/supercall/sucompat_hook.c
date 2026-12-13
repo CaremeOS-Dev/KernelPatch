@@ -27,7 +27,11 @@
 #include "../manager/manager.h"
 #include <hook.h>
 
-#define KP_EXECVE_NR __NR_execve /* 221 on arm64 */
+/* Symbolic, not a literal: <linux/unistd.h> pulls the arch table, so this is 221 on
+ * arm64 and 11 on arm32. Verified for the armv7 build by compiling a probe --
+ * (0 + 11) -- because getting this wrong hooks an unrelated syscall, which is exactly
+ * the mistake the supercall slot made with arm32 loop 45 (sys_brk). */
+#define KP_EXECVE_NR __NR_execve
 #define KP_SH_PATH SH_PATH       /* /system/bin/sh */
 
 static kp_syscall_fn_t kp_orig_execve;
@@ -40,7 +44,7 @@ static unsigned long kp_getname_flags_addr;
 static const char *kp_get_supercmd_sctx(const struct pt_regs *regs)
 {
 	static char sctx[SUPERCALL_SCONTEXT_LEN];
-	char __user **uargv = (char __user **)regs->regs[1];
+	char __user **uargv = (char __user **)KP_REGS(regs)[1];
 	int i;
 
 	if (!uargv)
@@ -85,8 +89,8 @@ static const char *kp_get_supercmd_sctx(const struct pt_regs *regs)
 static long kp_redirect_to_sh(const struct pt_regs *regs, const char *what, uid_t uid,
 			      bool su_exec, bool manager_exec, const char *sctx)
 {
-	char __user *ufilename = (char __user *)regs->regs[0];
-	char __user **uargv = (char __user **)regs->regs[1];
+	char __user *ufilename = (char __user *)KP_REGS(regs)[0];
+	char __user **uargv = (char __user **)KP_REGS(regs)[1];
 	const char *target = KP_SH_PATH;
 	struct file *fp;
 	bool use_apd = false;
@@ -239,7 +243,7 @@ static const char *kp_default_sctx(uid_t uid)
 static long kp_execve_handler(const struct pt_regs *regs)
 {
 	uid_t uid = from_kuid(current_user_ns(), current_uid());
-	char __user *ufilename = (char __user *)regs->regs[0];
+	char __user *ufilename = (char __user *)KP_REGS(regs)[0];
 	char filename[SU_PATH_MAX_LEN];
 	long flen;
 	bool su_ok, mgr_ok;
@@ -307,7 +311,16 @@ int kp_sucompat_hook_init(void)
 
 	rc = kp_hook_getname_flags();
 	if (rc)
-		logkfd("sucompat: getname_flags hook failed: %d\n", rc);
+		/*
+		 * logkw, not logkfd: this is the path-probe hook, i.e. the part that answers
+		 * "which su" with ENOENT for untrusted uids. It is allowed to fail without
+		 * failing the load -- the execve hook above already gives working su -- but a
+		 * silent failure would show up later as "the probe does not work" with nothing
+		 * in the log. On arm32 this hook is also the one that goes through the
+		 * instruction relocator on getname_flags, so it is the most likely to differ
+		 * from arm64.
+		 */
+		logkw("sucompat: getname_flags hook FAILED: %d (su still works, path probe does not)\n", rc);
 	else
 		logki("sucompat: getname_flags hook installed\n");
 	return 0;

@@ -9,6 +9,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/sched.h>
+#include <linux/sched/task_stack.h>
 #include <linux/seccomp.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
@@ -220,14 +221,14 @@ static int kp_kpm_has_config_compat;
 static uintptr_t kp_kpm_syscalln_name_addr(int nr, int is_compat)
 {
 	if (!is_compat && kp_sys_call_table)
-		return kp_sys_call_table[nr];
+		return (uintptr_t)kp_sys_call_table[nr];
 	return 0;
 }
 
 static uintptr_t kp_kpm_syscalln_addr(int nr, int is_compat)
 {
 	if (!is_compat && kp_sys_call_table)
-		return kp_sys_call_table[nr];
+		return (uintptr_t)kp_sys_call_table[nr];
 	return kp_kpm_syscalln_name_addr(nr, is_compat);
 }
 
@@ -262,8 +263,12 @@ static void kp_kpm_unhook_compat_syscalln(int nr, void *before, void *after)
 /* task_pt_regs */
 static struct pt_regs *kp_kpm_task_pt_reg(struct task_struct *task)
 {
-	unsigned long stack = (unsigned long)task_stack_page(task);
-	return (struct pt_regs *)(THREAD_SIZE + stack - sizeof(struct pt_regs));
+	/* Use the kernel's own macro instead of recomputing it. The obvious
+	 * "THREAD_SIZE + stack - sizeof(struct pt_regs)" happens to be right on arm64
+	 * but is wrong on arm32, where the top of the kernel stack leaves a gap
+	 * (THREAD_START_SP != THREAD_SIZE) -- it would hand back a pt_regs that is
+	 * 8 bytes off. */
+	return task_pt_regs(task);
 }
 
 /* SU allowlist / exclude (mirrors kpimg sucompat.c) */

@@ -5,6 +5,12 @@
  * Ported from kernel/patch/module/relo.c. Applies AArch64 RELA relocations to
  * a loaded KPM image. The encoder comes from insn.c.
  */
+#include "relo.h"
+
+#include <linux/errno.h>
+#include <linux/types.h>
+
+#if defined(__aarch64__)
 #include "insn.h"
 #include "module.h"
 
@@ -132,13 +138,13 @@ static int reloc_insn_imm(enum kp_aarch64_reloc_op op, void *place, u64 val, int
 	return 0;
 }
 
-int kp_apply_relocate(Elf64_Shdr *sechdrs, const char *strtab, unsigned int symindex,
+int kp_apply_relocate(kp_elf_shdr_t *sechdrs, const char *strtab, unsigned int symindex,
 		      unsigned int relsec, struct kp_module *me)
 {
 	return 0;
 }
 
-int kp_apply_relocate_add(Elf64_Shdr *sechdrs, const char *strtab, unsigned int symindex,
+int kp_apply_relocate_add(kp_elf_shdr_t *sechdrs, const char *strtab, unsigned int symindex,
 			  unsigned int relsec, struct kp_module *me)
 {
 	unsigned int i;
@@ -298,3 +304,40 @@ overflow:
 	pr_err("overflow in relocation type %d val %llx\n", (int)ELF64_R_TYPE(rel[i].r_info), val);
 	return -ENOEXEC;
 }
+
+#else /* !__aarch64__ */
+
+/*
+ * armv7 has no port of the KPM relocation engine. Everything above decodes AArch64
+ * instructions and the R_AARCH64_* relocation types; on 32-bit ARM a .kpm is an
+ * ELF32 object with Elf32_Rel relocations and R_ARM_* types, which is a different
+ * decoder entirely.
+ *
+ * The functions are still defined so the rest of the LKM links unchanged, and they
+ * report the gap honestly: a KPM supercall on armv7 gets -ENOSYS instead of
+ * silently relocating garbage. This is the only part of the armv7 port that is
+ * unimplemented -- supercall, su, kstorage and the sucompat hooks do not use it.
+ */
+int kp_apply_relocate(kp_elf_shdr_t *sechdrs, const char *strtab, unsigned int symindex,
+		      unsigned int relsec, struct kp_module *me)
+{
+	(void)sechdrs;
+	(void)strtab;
+	(void)symindex;
+	(void)relsec;
+	(void)me;
+	return -ENOSYS;
+}
+
+int kp_apply_relocate_add(kp_elf_shdr_t *sechdrs, const char *strtab, unsigned int symindex,
+			  unsigned int relsec, struct kp_module *me)
+{
+	(void)sechdrs;
+	(void)strtab;
+	(void)symindex;
+	(void)relsec;
+	(void)me;
+	return -ENOSYS;
+}
+
+#endif /* __aarch64__ */

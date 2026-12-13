@@ -144,3 +144,118 @@ int kp_patch_text(void *dst, const void *src, size_t len, int flags)
 }
 
 #endif /* __aarch64__ */
+
+/*
+ * ARMv7 (32-bit) backend.
+ *
+ * One path for everything, because on this kernel there is no single helper that
+ * covers both targets:
+ *
+ *   - sys_call_table (what the supercall channel needs) lives in rodata, not text;
+ *   - inline hook sites live in .text;
+ *   - the arm64 trick of writing through a fixmap alias of the physical page exists
+ *     on arm32 too (FIX_TEXT_POKE0) but does not do the icache maintenance that
+ *     patching instructions requires.
+ *
+ * So: flip the covering pages writable with the kernel's own set_memory_rw(),
+ * write with probe_kernel_write(), flip them back read-only, and invalidate the
+ * icache. set_memory_rw/set_memory_ro take a page-aligned address and a page count,
+ * and are the primitives arch/arm uses for exactly this (set_kernel_text_rw() is a
+ * thin wrapper around them). Resolving them through kallsyms keeps the ko free of
+ * any dependency on them being exported.
+ *
+ * An earlier revision sent every 4-byte aligned write through patch_text(); that was
+ * wrong for sys_call_table, which is not in the text mapping. patch_text() is still
+ * resolved and used for the single-instruction case, but only after establishing
+ * that the address really is inside [_stext, _etext].
+ */
+#ifdef __arm__
+
+#include "patch_memory.h"
+#include "symbol_resolver.h"
+
+#include <linux/compiler.h>
+#include <linux/mm.h>
+#include <linux/types.h>
+#include <linux/uaccess.h>
+#include <asm/cacheflush.h>
+#include <asm/page.h>
+#include <asm/set_memory.h>
+
+#include "../include/kp_lkm.h"
+
+static int (*kp_set_memory_rw_fn)(unsigned long addr, int numpages);
+static int (*kp_set_memory_ro_fn)(unsigned long addr, int numpages);
+static int (*kp_patch_text_fn)(void *addr, unsigned int insn);
+static unsigned long kp_stext;
+static unsigned long kp_etext;
+
+int kp_patch_memory_init(void)
+{
+	kp_set_memory_rw_fn = (void *)kp_resolve_symbol("set_memory_rw");
+	kp_set_memory_ro_fn = (void *)kp_resolve_symbol("set_memory_ro");
+	kp_patch_text_fn = (void *)kp_resolve_symbol("patch_text");
+	kp_stext = kp_resolve_symbol("_stext");
+	kp_etext = kp_resolve_symbol("_etext");
+
+	if (!kp_set_memory_rw_fn) {
+		logke("armv7: set_memory_rw unresolved, cannot patch kernel memory\n");
+		return -ENOENT;
+	}
+	logki("patch memory ready (armv7: set_memory_rw=%px ro=%d steps [%lx,%lx) patch_text=%px)\n",
+	      kp_set_memory_rw_fn, kp_set_memory_ro_fn != 0, kp_stext, kp_etext,
+	      kp_patch_text_fn);
+	return 0;
+}
+
+static bool kp_addr_in_text(unsigned long addr)
+{
+	if (!kp_stext || !kp_etext || kp_etext <= kp_stext)
+		return false;
+	return addr >= kp_stext && addr < kp_etext;
+}
+
+__attribute__((no_sanitize("cfi")))
+int kp_patch_text(void *dst, const void *src, size_t len, int flags)
+{
+	unsigned long addr = (unsigned long)dst;
+	unsigned long start = addr & PAGE_MASK;
+	unsigned long end = (addr + len + PAGE_SIZE - 1) & PAGE_MASK;
+	int npages = (int)((end - start) >> PAGE_SHIFT);
+	int ret;
+
+	(void)flags;
+
+	/* Single instruction inside .text: let the kernel do it, it takes care of
+	 * the icache as well. Only reached once _stext/_etext are known, so a
+	 * rodata address can never be sent to a text-poking helper. */
+	if (kp_patch_text_fn && len == 4 && (addr & 3) == 0 && kp_addr_in_text(addr))
+		return kp_patch_text_fn(dst, *(const unsigned int *)src);
+
+	ret = kp_set_memory_rw_fn(start, npages);
+	if (ret) {
+		logke("armv7: set_memory_rw(0x%lx, %d) failed: %d\n", start, npages, ret);
+		return -EACCES;
+	}
+
+	ret = (int)probe_kernel_write(dst, src, len);
+
+	/* Put the pages back: this kernel is built with CONFIG_STRICT_KERNEL_RWX and
+	 * CONFIG_STRICT_MODULE_RWX, so leaving text writable would weaken a
+	 * mitigation for the rest of the boot. */
+	if (kp_set_memory_ro_fn)
+		kp_set_memory_ro_fn(start, npages);
+
+	/* ARM32's flush_icache_range() returns void -- it must not be used in a
+	 * condition here. */
+	flush_icache_range(addr, addr + len);
+
+	if (ret) {
+		logke("armv7: probe_kernel_write(0x%lx, %zu) failed: %d\n", addr, len, ret);
+		return -EFAULT;
+	}
+	return 0;
+}
+
+#endif /* __arm__ */
+

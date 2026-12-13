@@ -86,7 +86,7 @@ long kp_handle_supercall(long cmd, long a1, long a2, long a3, long a4)
 		return kp_control_feature_sc((const char __user *)a1, (int)a2);
 
 	default:
-		logkd("unsupported supercall cmd 0x%lx\n", cmd);
+		logkw("unsupported supercall cmd 0x%lx\n", cmd);
 		return -ENOSYS;
 	}
 }

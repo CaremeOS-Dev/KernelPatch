@@ -11,15 +11,14 @@
 #define _KP_LKM_PATCH_MEMORY_H_
 #include <linux/types.h>
 
-/* Only arm64 is wired up in the framework. */
-#ifndef __aarch64__
-#error "kp lkm framework: only arm64 is wired up for now"
-#endif
-
 #define KP_PATCH_TEXT_FLUSH_DCACHE 1
 #define KP_PATCH_TEXT_FLUSH_ICACHE 2
 
-int kp_patch_memory_init(void); /* resolve aarch64_insn_patch_text_nosync */
+/* Pulling in linux/set_memory.h, cacheflush.h or patch.h from a .ko that was
+ * compiled without the kernel's generated headers produces "implicit declaration"
+ * warnings but nothing fatal, and the prototypes are stable across the versions we
+ * build for. */
+int kp_patch_memory_init(void); /* resolve init_mm (and, on armv7, the text helpers) */
 int kp_patch_text(void *dst, const void *src, size_t len, int flags);
 
 #endif /* _KP_LKM_PATCH_MEMORY_H_ */
