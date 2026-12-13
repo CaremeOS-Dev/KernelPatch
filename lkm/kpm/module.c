@@ -72,7 +72,13 @@ static struct mm_struct *kp_kpm_init_mm;
  * compiled without bti c landing pads, but GKI kernels set PTE_GP on module_alloc
  * pages, and module_alloc may return PXN pages (NX) that set_memory_x() fails to
  * flip on some builds.  Clearing PXN/UXN makes the image executable and clearing
- * GP disables BTI so every indirect call (BLR) from KPM code works. */
+ * GP disables BTI so every indirect call (BLR) from KPM code works.
+ *
+ * arm64 only: PTE_PXN / PTE_UXN / PTE_GP, p4d_offset, pud_sect and pmd_sect are all
+ * arm64 concepts. armv7 has none of them, and the KPM loader is not ported there
+ * (see kpm/relo.c), so the function compiles to an empty stub rather than being
+ * deleted -- that keeps the call sites identical on both architectures. */
+#if defined(__aarch64__)
 static void kp_clear_bti_gp(unsigned long base, unsigned long size)
 {
 	unsigned long addr, end;
@@ -115,6 +121,13 @@ static void kp_clear_bti_gp(unsigned long base, unsigned long size)
 		}
 	}
 }
+#else /* !__aarch64__ */
+static void kp_clear_bti_gp(unsigned long base, unsigned long size)
+{
+	(void)base;
+	(void)size;
+}
+#endif /* __aarch64__ */
 
 /* Runtime-resolved kernel functions and raw KPM callbacks cannot participate
  * in this LKM's CFI jump table. Keep CFI enabled everywhere else and exempt
@@ -145,11 +158,18 @@ static void kp_free_exec(void *region)
 __attribute__((no_sanitize("cfi")))
 static void kp_flush_kpm_icache(void *start, size_t size)
 {
-	(void)start; (void)size; (void)kp_flush_icache_all_fn;
+	(void)start; (void)size;
+#if defined(__aarch64__)
+	(void)kp_flush_icache_all_fn;
 	dsb(ishst);
 	asm volatile("ic iallu");
 	dsb(ish);
 	isb();
+#else
+	/* armv7 has no `ic iallu`, and dsb(ishst)/isb() take different operands there.
+	 * Its equivalent is the kernel's cache-maintenance helper. */
+	__flush_icache_all();
+#endif
 }
 
 __attribute__((no_sanitize("cfi")))
@@ -422,9 +442,9 @@ static int apply_relocations(struct kp_module *mod, const struct kp_load_info *i
 		if (!(info->sechdrs[infosec].sh_flags & SHF_ALLOC))
 			continue;
 		if (info->sechdrs[i].sh_type == SHT_REL) {
-			rc = kp_apply_relocate(info->sechdrs, info->strtab, info->index.sym, i, mod);
+			rc = kp_apply_relocate((kp_elf_shdr_t *)info->sechdrs, info->strtab, info->index.sym, i, mod);
 		} else if (info->sechdrs[i].sh_type == SHT_RELA) {
-			rc = kp_apply_relocate_add(info->sechdrs, info->strtab, info->index.sym, i, mod);
+			rc = kp_apply_relocate_add((kp_elf_shdr_t *)info->sechdrs, info->strtab, info->index.sym, i, mod);
 		}
 		if (rc < 0)
 			break;
@@ -708,10 +728,16 @@ int kp_kpm_safe_kallsyms_on_each_symbol(kp_kallsyms_cb_t fn, void *data)
 		pad[1] = 0;
 		slot[0] = 0xd503245f; /* bti c */
 		slot[1] = 0x14000000 | (((unsigned long)off >> 2) & 0x03ffffff); /* b <fn> */
+#if defined(__aarch64__)
 		dsb(ishst);
 		asm volatile("ic iallu");
 		dsb(ish);
 		isb();
+#else
+		/* armv7: the trampoline words were written as plain data, so the kernel's
+		 * cache-maintenance helper is what makes them visible. */
+		__flush_icache_all();
+#endif
 		spin_unlock_irqrestore(&module_lock, flags);
 	}
 
