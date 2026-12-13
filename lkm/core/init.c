@@ -58,6 +58,13 @@ __attribute__((naked)) int __init kernelpatch_init_early(void)
 int __init kernelpatch_init(void)
 {
 	int rc;
+	/* Which pieces this attempt installed. See the unwind label: a module whose
+	 * init returns an error has its memory freed, so anything still hooked into
+	 * it would be a jump into freed pages. */
+	bool have_kcfi = false;
+	bool have_supercall = false;
+	bool have_sucompat = false;
+	bool have_lsm = false;
 
 	logki("KernelPatch LKM loading (version %x, kernel %x)\n", kpver, (unsigned)LINUX_VERSION_CODE);
 
@@ -148,8 +155,11 @@ int __init kernelpatch_init(void)
 		return rc;
 
 	rc = kp_bypass_kcfi();
-	if (rc)
+	if (rc) {
 		logkw("CFI bypass failed: %d\n", rc);
+	} else {
+		have_kcfi = true;
+	}
 
 	rc = kp_kpm_init();
 	if (rc)
@@ -157,11 +167,13 @@ int __init kernelpatch_init(void)
 
 	rc = kp_supercall_install();
 	if (rc)
-		return rc;
+		goto unwind;
+	have_supercall = true;
 
 	rc = kp_sucompat_hook_init();
 	if (rc)
-		return rc;
+		goto unwind;
+	have_sucompat = true;
 
 	/* Synchronous manager scan; runs in the caller's (root) context so SELinux
 	 * allows reading /data. The appid may still be invalid if the manager is
@@ -171,9 +183,37 @@ int __init kernelpatch_init(void)
 	/* Re-derive the manager uid when the package manager swaps in a fresh
 	 * packages.list (e.g. after the manager app is updated/reinstalled). */
 	hook_rename_lsm();
+	have_lsm = true;
 
 	logki("KernelPatch LKM ready\n");
 	return 0;
+
+unwind:
+	/*
+	 * Undo whatever this attempt installed, in the reverse order of installation.
+	 *
+	 * This is not tidiness. When a module's init returns an error the kernel frees
+	 * the module's memory, so a hook that was already installed and whose
+	 * trampoline or target lives in this module becomes a jump into freed pages --
+	 * a panic on the next call, at a time and place unrelated to the load that
+	 * caused it. On a first bring-up of a new architecture a half-finished install
+	 * is the *expected* case, so every failing step has to clean up after itself.
+	 */
+	logkw("LKM init failed (%d), unwinding what was installed\n", rc);
+	if (have_lsm) {
+		hook_rename_lsm_exit();
+	}
+	if (have_sucompat) {
+		kp_sucompat_hook_exit();
+	}
+	if (have_supercall) {
+		kp_supercall_uninstall();
+	}
+	if (have_kcfi) {
+		kp_bypass_kcfi_exit();
+	}
+	logkw("LKM init: nothing left installed\n");
+	return rc;
 }
 
 static void __exit kernelpatch_exit(void)
