@@ -44,6 +44,11 @@ fail=0
 while IFS= read -r src; do
     case "$src" in
         */kpm/*) continue ;;
+        # This directory holds the build chain itself (the entry object, the KPM stub
+        # and the symbol-name table). They are compiled below as explicit extras, so
+        # picking them up here as ordinary sources would define everything twice and
+        # fail the link.
+        */arm32-build/*) continue ;;
     esac
     base=$(basename "$src" .c)
     obj="$OUT/$base.o"
