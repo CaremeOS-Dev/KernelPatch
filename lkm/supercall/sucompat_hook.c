@@ -40,7 +40,7 @@ static unsigned long kp_getname_flags_addr;
 static const char *kp_get_supercmd_sctx(const struct pt_regs *regs)
 {
 	static char sctx[SUPERCALL_SCONTEXT_LEN];
-	char __user **uargv = (char __user **)regs->regs[1];
+	char __user **uargv = (char __user **)KP_REGS(regs)[1];
 	int i;
 
 	if (!uargv)
@@ -85,8 +85,8 @@ static const char *kp_get_supercmd_sctx(const struct pt_regs *regs)
 static long kp_redirect_to_sh(const struct pt_regs *regs, const char *what, uid_t uid,
 			      bool su_exec, bool manager_exec, const char *sctx)
 {
-	char __user *ufilename = (char __user *)regs->regs[0];
-	char __user **uargv = (char __user **)regs->regs[1];
+	char __user *ufilename = (char __user *)KP_REGS(regs)[0];
+	char __user **uargv = (char __user **)KP_REGS(regs)[1];
 	const char *target = KP_SH_PATH;
 	struct file *fp;
 	bool use_apd = false;
@@ -239,7 +239,7 @@ static const char *kp_default_sctx(uid_t uid)
 static long kp_execve_handler(const struct pt_regs *regs)
 {
 	uid_t uid = from_kuid(current_user_ns(), current_uid());
-	char __user *ufilename = (char __user *)regs->regs[0];
+	char __user *ufilename = (char __user *)KP_REGS(regs)[0];
 	char filename[SU_PATH_MAX_LEN];
 	long flen;
 	bool su_ok, mgr_ok;
