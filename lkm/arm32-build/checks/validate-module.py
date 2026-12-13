@@ -163,6 +163,24 @@ class Checker:
         if modname is None:
             self.fail("no name= in .modinfo")
 
+        # .plt / .init.plt (required because CONFIG_ARM_MODULE_PLTS is on)
+        #
+        # arch/arm/kernel/module.c module_frob_arch_sections() looks both sections up by
+        # name and answers -ENOEXEC with "module PLT section(s) missing" if either is
+        # absent. kbuild creates them from scripts/module.lds.S; a hand-linked module has
+        # to emit them itself. This check was added after the device reported exactly that
+        # message for a module that passed everything else modelled here.
+        for needed in (".plt", ".init.plt"):
+            if needed not in names:
+                self.fail("missing %s -- kernel would answer -ENOEXEC "
+                          "(\"module PLT section(s) missing\")" % needed)
+            else:
+                sh = shdrs[names[needed]]
+                if not (sh["flags"] & 0x4):  # SHF_EXECINSTR
+                    self.fail("%s is not executable (vendor modules have it as AX)" % needed)
+                else:
+                    self.note("%s present (%d bytes, AX)" % (needed, sh["size"]))
+
         # __versions (required because CONFIG_MODULE_FORCE_LOAD is off)
         vs = names.get("__versions")
         if vs is None:

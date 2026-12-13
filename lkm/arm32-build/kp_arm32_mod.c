@@ -69,6 +69,22 @@ MODULE_DESCRIPTION("KernelPatch arm32 jailbreak bootstrap");
 MODULE_INFO(vermagic, VERMAGIC_STRING);
 MODULE_INFO(name, KBUILD_MODNAME);
 
+/*
+ * Mandatory on kernels built with CONFIG_ARM_MODULE_PLTS=y: the ARM loader's
+ * module_frob_arch_sections() looks for .plt and .init.plt by name and refuses the image
+ * with "module PLT section(s) missing" if either is absent. kbuild emits them via
+ * scripts/module.lds.S (".plt 0 : { BYTE(0) }"); a hand-linked module has to emit the
+ * same one-byte executable placeholders itself.
+ */
+__asm__(
+	"	.section .plt,\"ax\",%progbits\n"
+	"	.balign 16\n"
+	"	.byte 0\n"
+	"	.previous\n"
+	"	.section .init.plt,\"ax\",%progbits\n"
+	"	.byte 0\n"
+	"	.previous\n");
+
 // modpost normally emits this into <module>.mod.c. Without kbuild we emit it
 // ourselves; the kernel rejects the module unless this section exists and its size
 // is exactly sizeof(struct module), so the size is asserted at build time by

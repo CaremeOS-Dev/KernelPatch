@@ -39,6 +39,34 @@ struct module __this_module
 MODULE_INFO(vermagic, VERMAGIC_STRING);
 
 /*
+ * .plt and .init.plt are mandatory on this kernel.
+ *
+ * It is built with CONFIG_ARM_MODULE_PLTS=y, and the ARM loader's
+ * module_frob_arch_sections() looks for those two sections by name and rejects the image
+ * with "module PLT section(s) missing" if either is absent. kbuild gets them from
+ * scripts/module.lds.S:
+ *
+ *     .init.plt 0 : { BYTE(0) }
+ *     .plt 0 : { BYTE(0) }
+ *
+ * A hand-linked module does not run that script, so it has to emit the same one-byte
+ * executable placeholders itself. Their size is overwritten by the kernel (it appends the
+ * PLT entries it needs); what matters is that the sections exist and are allocatable +
+ * executable, which is why the vendor modules show them as AX.
+ *
+ * This was the actual reason the module was rejected on the device, after the
+ * __versions/vermagic work had already been done.
+ */
+__asm__(
+	"	.section .plt,\"ax\",%progbits\n"
+	"	.balign 16\n"
+	"	.byte 0\n"
+	"	.previous\n"
+	"	.section .init.plt,\"ax\",%progbits\n"
+	"	.byte 0\n"
+	"	.previous\n");
+
+/*
  * modpost also emits name=<KBUILD_MODNAME> into .modinfo, and the loader needs it:
  * setup_load_info() looks the module name up there and rejects the image when the
  * entry is absent. .gnu.linkonce.this_module has .name too, but that field is
