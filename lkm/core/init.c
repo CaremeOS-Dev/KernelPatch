@@ -170,10 +170,21 @@ int __init kernelpatch_init(void)
 		goto unwind;
 	have_supercall = true;
 
+#ifdef KP_LKM_NO_SUCOMPAT_HOOK
+	/*
+	 * Risk-slicing build. The supercall channel is one write to sys_call_table; the
+	 * sucompat hooks are inline patches on execve/getname_flags, which go through
+	 * the instruction relocator and are the part most likely to misbehave on a new
+	 * architecture. Building with this defined gives a module that exercises only
+	 * the syscall-table write, so a crash separates the two instead of blaming both.
+	 */
+	logkw("build: sucompat inline hooks disabled (supercall channel only)\n");
+#else
 	rc = kp_sucompat_hook_init();
 	if (rc)
 		goto unwind;
 	have_sucompat = true;
+#endif
 
 	/* Synchronous manager scan; runs in the caller's (root) context so SELinux
 	 * allows reading /data. The appid may still be invalid if the manager is
@@ -218,7 +229,9 @@ unwind:
 
 static void __exit kernelpatch_exit(void)
 {
+#ifndef KP_LKM_NO_SUCOMPAT_HOOK
 	kp_sucompat_hook_exit();
+#endif
 	hook_rename_lsm_exit();
 	kp_supercall_uninstall();
 	/* Unhook the CFI bypass last so it shields the other teardown from
