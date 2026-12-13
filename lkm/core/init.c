@@ -63,6 +63,58 @@ int __init kernelpatch_init(void)
 
 	kp_symres_init();
 
+#ifdef KP_LKM_PROBE_ONLY
+	/*
+	 * Bring-up build: resolve every symbol the armv7 port depends on, print a
+	 * pass/fail line for each, then return success without installing anything.
+	 *
+	 * This format is deliberate. On a device whose dmesg is replaced by a stub
+	 * that refuses to run, a bare errno cannot say *which* kernel symbol is
+	 * missing; a table like this can. And returning success keeps the two
+	 * failure modes apart:
+	 *
+	 *   probe loads + table is all OK  ->  loading, relocation and symbol lookup
+	 *                                     all work, so a later crash in the full
+	 *                                     build can only come from hook installation
+	 *   probe loads + some lines 0    ->  that exact symbol is absent on this
+	 *                                     kernel and the port has to stop using it
+	 *   probe does not load at all    ->  the problem is in the ELF/modversions
+	 *                                     layer, not in the code
+	 */
+	{
+		static const char *const kp_probe_syms[] = {
+			/* bootstrap + resolver */
+			"kallsyms_lookup_name", "kallsyms_on_each_symbol",
+			/* syscall hijack */
+			"sys_call_table",
+			/* memory patching */
+			"set_memory_rw", "set_memory_ro", "patch_text", "_stext", "_etext",
+			/* cred/su */
+			"commit_creds", "prepare_creds", "prepare_kernel_cred",
+			"abort_creds", "init_cred",
+			/* task iteration used by the allowlist */
+			"init_task", "find_get_task_by_vpid",
+			/* SELinux scontext translation */
+			"security_secctx_to_secid",
+		};
+		unsigned int i;
+		unsigned int ok = 0, miss = 0;
+
+		for (i = 0; i < sizeof(kp_probe_syms) / sizeof(kp_probe_syms[0]); i++) {
+			unsigned long a = kp_resolve_symbol(kp_probe_syms[i]);
+			if (a) {
+				ok++;
+				logki("PROBE ok   %-28s %lx\n", kp_probe_syms[i], a);
+			} else {
+				miss++;
+				logki("PROBE MISS %-28s (not in kallsyms)\n", kp_probe_syms[i]);
+			}
+		}
+		logki("PROBE build: %u resolved, %u missing, nothing installed\n", ok, miss);
+	}
+	return 0;
+#endif
+
 	rc = kp_syscall_table_init();
 	if (rc)
 		return rc;
