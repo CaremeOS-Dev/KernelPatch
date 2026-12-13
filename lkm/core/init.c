@@ -147,12 +147,23 @@ int __init kernelpatch_init(void)
 	 * at insmod time; the supercall path remains the manager's fallback. */
 	kp_su_load_config();
 
+#ifdef KP_LKM_NO_SUCOMPAT_HOOK
+	/*
+	 * Minimal build: no inline hook is installed anywhere, so neither the
+	 * executable-memory allocator (hook_runtime) nor the CFI bypass is needed.
+	 * Skipping them removes two dependencies -- module_alloc/set_memory_x and the
+	 * arm64 CFI symbols -- from the build whose only purpose is to prove the
+	 * sys_call_table write works. kp_supercall_install() below uses kp_patch_text,
+	 * which does not go through the hook runtime.
+	 */
+	logkw("build: hook runtime and CFI bypass disabled (nothing is inline-hooked)\n");
+#else
 	rc = kp_hook_runtime_init();
 	if (rc)
 		/* No executable-memory path for hook trampolines (set_memory_x and
 		 * execmem_alloc both missing). Continuing would call a NULL allocator
 		 * and crash the kernel; fail the load cleanly instead. */
-		return rc;
+		goto unwind;
 
 	rc = kp_bypass_kcfi();
 	if (rc) {
@@ -160,6 +171,7 @@ int __init kernelpatch_init(void)
 	} else {
 		have_kcfi = true;
 	}
+#endif
 
 	rc = kp_kpm_init();
 	if (rc)
@@ -191,10 +203,26 @@ int __init kernelpatch_init(void)
 	 * not installed yet; the supercall handler re-checks per call. */
 	kp_manager_init();
 
+#ifdef KP_LKM_NO_SUCOMPAT_HOOK
+	/*
+	 * The rename hook is an *inline* hook too -- it patches security_path_rename
+	 * in the text mapping, so it needs the executable-memory allocator and the
+	 * instruction relocator, exactly like the sucompat hooks. Leaving it in would
+	 * have defeated the point of this build: a crash could still have come from
+	 * inline patching while the log said "supercall channel only".
+	 *
+	 * Consequence: this build cannot re-crown the manager after the package
+	 * manager rewrites packages.list, so the manager has to be installed before
+	 * the module is loaded. That is the price of a build whose only kernel write
+	 * is sys_call_table[nr].
+	 */
+	logkw("build: rename LSM hook disabled (only sys_call_table is written)\n");
+#else
 	/* Re-derive the manager uid when the package manager swaps in a fresh
 	 * packages.list (e.g. after the manager app is updated/reinstalled). */
 	hook_rename_lsm();
 	have_lsm = true;
+#endif
 
 	logki("KernelPatch LKM ready\n");
 	return 0;
