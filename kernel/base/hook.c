@@ -1170,6 +1170,30 @@ hook_err_t hook_wrap(void *func, int32_t argno, void *before, void *after, void 
     if (err) goto err;
     err = hook_chain_add(chain, before, after, udata);
     if (err) goto err;
+#ifdef KP_LKM_HOOK_PREPARE_ONLY
+    /*
+     * Diagnostic build: everything above (executable-memory allocation, instruction
+     * relocation, transit-body generation) has run; only the patch of live code is
+     * skipped. Nothing is modified, so this cannot wedge the kernel, and the log carries
+     * enough to check the generated code offline: the original instructions, the
+     * relocated ones, and the transit body the chain would execute.
+     */
+    {
+        int di;
+        logki("PREPARE-ONLY: origin=0x%llx replace=0x%llx tramp=%d relo=%d\n",
+              hook->origin_addr, hook->replace_addr, hook->tramp_insts_num,
+              hook->relo_insts_num);
+        for (di = 0; di < hook->tramp_insts_num && di < 8; di++)
+            logki("PREPARE-ONLY: orig[%d] = 0x%08x\n", di, hook->origin_insts[di]);
+        for (di = 0; di < hook->relo_insts_num && di < 12; di++)
+            logki("PREPARE-ONLY: relo[%d] = 0x%08x\n", di, hook->relo_insts[di]);
+        for (di = 0; di < TRANSIT_INST_NUM && di < 48; di++)
+            logki("PREPARE-ONLY: transit[%d] = 0x%08x\n", di, chain->transit[di]);
+        logki("PREPARE-ONLY: NOT installing\n");
+    }
+    hook_mem_free(chain);
+    return HOOK_NO_ERR;
+#endif
     hook_chain_install(chain);
     logkv("Wrap func: %llx succsseed\n", hook->func_addr);
     return HOOK_NO_ERR;

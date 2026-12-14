@@ -37,8 +37,40 @@
 
 static kp_syscall_fn_t kp_orig_truncate;
 
-static long kp_supercall_handler(const struct pt_regs *regs)
+/*
+ * The handler has to match what the table entry looks like on this architecture; see
+ * kp_syscall_fn_t in infra/syscall_table.h for why. Parametrising it keeps one body:
+ *
+ *   arm64: long h(const struct pt_regs *)     -> arguments come from regs->regs[]
+ *   arm32: long h(a0, a1, a2, a3)             -> the SWI vector leaves them in r0..r3
+ *
+ * KP only ever needs a0..a3 for the supercall channel, so the four-argument arm32 form
+ * loses nothing.
+ */
+#if defined(__arm__) && !defined(CONFIG_ARCH_HAS_SYSCALL_WRAPPER)
+
+#define KP_SC_ARG(i) kp_sc_args[i]
+/* Forward the original syscall with the arguments it was entered with. */
+#define KP_SC_PASSTHRU kp_sc_a0, kp_sc_a1, kp_sc_a2, kp_sc_a3
+#define KP_SC_DECL                                                                    \
+	unsigned long kp_sc_a0, unsigned long kp_sc_a1, unsigned long kp_sc_a2,         \
+		unsigned long kp_sc_a3
+#define KP_SC_BIND                                                                    \
+	unsigned long kp_sc_args[4] = { kp_sc_a0, kp_sc_a1, kp_sc_a2, kp_sc_a3 }
+
+static long kp_supercall_handler(KP_SC_DECL)
 {
+	KP_SC_BIND;
+#else
+
+#define KP_SC_ARG(i) KP_REGS(kp_sc_regs)[i]
+#define KP_SC_PASSTHRU kp_sc_regs
+#define KP_SC_DECL const struct pt_regs *kp_sc_regs
+#define KP_SC_BIND
+
+static long kp_supercall_handler(KP_SC_DECL)
+{
+#endif
 	uid_t uid = from_kuid(current_user_ns(), current_uid());
 
 	/* The manager may grant/revoke allowlist entries; an already-allowed uid
@@ -59,18 +91,18 @@ static long kp_supercall_handler(const struct pt_regs *regs)
 		logkw("supercall: uid %u not authorized (manager?%d allow?%d)\n", uid,
 		      kp_is_manager_uid(uid), kp_is_su_allow_uid(uid));
 		if (kp_orig_truncate)
-			return kp_orig_truncate(regs);
+			return kp_orig_truncate(KP_SC_PASSTHRU);
 		return -ENOSYS;
 	}
 
-	long ver_xx_cmd = KP_REGS(regs)[1];
+	long ver_xx_cmd = (long)KP_SC_ARG(1);
 	long cmd = ver_xx_cmd & 0xFFFF;
 	if (cmd < SUPERCALL_HELLO || cmd > SUPERCALL_MAX) {
 		logkw("bad supercall cmd 0x%lx\n", cmd);
-		return kp_orig_truncate ? kp_orig_truncate(regs) : -EINVAL;
+		return kp_orig_truncate ? kp_orig_truncate(KP_SC_PASSTHRU) : -EINVAL;
 	}
 
-	return kp_handle_supercall(cmd, KP_REGS(regs)[2], KP_REGS(regs)[3], KP_REGS(regs)[4], KP_REGS(regs)[5]);
+	return kp_handle_supercall(cmd, KP_SC_ARG(2), KP_SC_ARG(3), 0, 0);
 }
 
 int kp_supercall_install(void)

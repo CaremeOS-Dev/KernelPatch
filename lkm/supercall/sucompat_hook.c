@@ -79,6 +79,7 @@ static const char *kp_get_supercmd_sctx(const struct pt_regs *regs)
 	return NULL;
 }
 
+#if !(defined(__arm__) && !defined(CONFIG_ARCH_HAS_SYSCALL_WRAPPER))
 /* Grant root and repoint the execve to apd (su only, if installed) or sh.
  * @su_exec: true when the intercepted binary is an actual su invocation (so a
  * -c/-u command must be preserved for apd's root_shell); false for SUPERCMD
@@ -162,6 +163,7 @@ passthrough:
 		return kp_orig_execve(regs);
 	return -ENOSYS;
 }
+#endif
 
 /* ---- getname_flags path-probe redirect -------------------------------- */
 
@@ -224,6 +226,8 @@ static int kp_hook_getname_flags(void)
 	}
 	logki("sucompat: getname_flags at %px\n", (void *)addr);
 	kp_getname_flags_addr = addr;
+	/* The prepare-only diagnostic lives in hook_wrap() itself (kernel/base/hook.c), so
+	 * the normal call is used for every build; see KP_LKM_HOOK_PREPARE_ONLY there. */
 	return hook_wrap3((void *)addr, 0, kp_after_getname_flags, 0);
 }
 
@@ -240,6 +244,14 @@ static const char *kp_default_sctx(uid_t uid)
 	return ALL_ALLOW_SCONTEXT_MAGISK;
 }
 
+/*
+ * Not built on arm32 yet: a sys_call_table entry there takes the raw syscall
+ * arguments (see kp_syscall_fn_t), not a struct pt_regs, so this handler would be
+ * entered with a user pointer where it expects a pt_regs. Rewriting it for the raw
+ * argument form is a separate change; until then arm32 installs only the
+ * getname_flags inline hook, which does not depend on the syscall convention.
+ */
+#if !(defined(__arm__) && !defined(CONFIG_ARCH_HAS_SYSCALL_WRAPPER))
 static long kp_execve_handler(const struct pt_regs *regs)
 {
 	uid_t uid = from_kuid(current_user_ns(), current_uid());
@@ -301,13 +313,21 @@ passthrough:
 		return kp_orig_execve(regs);
 	return -ENOSYS;
 }
+#endif /* !arm32 raw-argument sys_call_table */
 
 int kp_sucompat_hook_init(void)
 {
-	int rc = kp_syscall_hook(KP_EXECVE_NR, kp_execve_handler, &kp_orig_execve);
+	int rc = 0;
+
+#if !(defined(__arm__) && !defined(CONFIG_ARCH_HAS_SYSCALL_WRAPPER))
+	rc = kp_syscall_hook(KP_EXECVE_NR, kp_execve_handler, &kp_orig_execve);
 	if (rc)
 		return rc;
 	logki("sucompat: execve hook installed (su path %s -> %s)\n", kp_su_get_path(), KP_SH_PATH);
+#else
+	logkw("sucompat: execve hook NOT installed on this build (arm32 sys_call_table takes "
+	      "raw arguments; the handler is written for pt_regs)\n");
+#endif
 
 	rc = kp_hook_getname_flags();
 	if (rc)

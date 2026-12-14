@@ -8,9 +8,17 @@
 #include <linux/types.h>
 #include <linux/vmalloc.h>
 #include <asm/cacheflush.h>
+#include <asm/barrier.h>
+#include <linux/stop_machine.h>
+#include <linux/smp.h>
 
 #include "../include/kp_lkm.h"
 #include <hook.h>
+
+#ifdef KP_LKM_HOOK_PREPARE_ONLY
+/* Exposed so the sucompat path can run prepare without installing (diagnostic build). */
+hook_err_t kp_hook_prepare_only(void *func, int argno);
+#endif
 #include "../infra/patch_memory.h"
 #include "../infra/symbol_resolver.h"
 
@@ -44,6 +52,9 @@ static void (*kp_hook_execmem_free)(void *ptr);
 static void *(*kp_hook_module_alloc)(unsigned long size);
 static void (*kp_hook_module_memfree)(void *region);
 static void (*kp_hook_flush_icache_all)(void);
+/* stop_machine() is what serialises a code patch against the other CPUs; kpimg uses it
+ * for exactly this and it is required here because getname_flags runs on every core. */
+static int (*kp_hook_stop_machine)(int (*fn)(void *), void *data, struct cpumask *cpus);
 static int (*kp_hook_set_memory_x)(unsigned long addr, int numpages);
 
 /* noinline: these are raw resolved function pointers; if inlined into a
@@ -83,8 +94,18 @@ static void kp_hook_exec_free(void *region)
 __attribute__((no_sanitize("cfi")))
 static void kp_hook_flush_all(void)
 {
+#if defined(__arm__)
+	/*
+	 * Resolving the symbol `flush_icache_all` is useless on this kernel: it is absent
+	 * from kallsyms, so the old code took the NULL branch and never invalidated
+	 * anything. asm/cacheflush.h provides __flush_icache_all() inline for arm32, which
+	 * is exactly the IC IALLU this needs and cannot fail to resolve.
+	 */
+	__flush_icache_all();
+#else
 	if (kp_hook_flush_icache_all)
 		kp_hook_flush_icache_all();
+#endif
 }
 
 int kp_hook_runtime_init(void)
@@ -95,6 +116,9 @@ int kp_hook_runtime_init(void)
 	kp_hook_execmem_free = (void *)kp_resolve_symbol("execmem_free");
 	kp_hook_flush_icache_all = (void *)kp_resolve_symbol("flush_icache_all");
 	kp_hook_set_memory_x = (int (*)(unsigned long, int))kp_resolve_symbol("set_memory_x");
+	kp_hook_stop_machine = (void *)kp_resolve_symbol("stop_machine");
+	if (!kp_hook_stop_machine)
+		logkw("stop_machine unresolved; inline hooks will not be CPU-serialised\n");
 	if (!kp_hook_module_alloc)
 		logkw("module_alloc not found; using execmem_alloc/vmalloc for hook memory\n");
 	if (!kp_hook_set_memory_x && !kp_hook_execmem_alloc) {
@@ -176,7 +200,57 @@ void hook_mem_free(void *payload)
 	mutex_unlock(&kp_hook_lock);
 }
 
-int hotpatch(void *addrs[], uint32_t values[], int count)
+#ifdef KP_LKM_HOOK_PREPARE_ONLY
+/*
+ * Diagnostic build: run exactly the steps hook_wrap() runs up to (but not including)
+ * hook_chain_install(), then free everything.
+ *
+ * It exists to locate the C2 crash without a panic backtrace (this kernel has no
+ * CONFIG_PSTORE and no last_kmsg, so nothing survives the reboot). The steps that could
+ * fail are the executable-memory allocation and the instruction relocation; this build
+ * exercises both and logs the original and relocated instruction words, while never
+ * patching live code -- so it cannot crash the way a bad trampoline does.
+ */
+hook_err_t kp_hook_prepare_only(void *func, int argno)
+{
+	uint64_t faddr = (uint64_t)func;
+	/* arm32 has no PAC and no kCFI veneers, so the entry point is the address itself
+	 * (hook.c uses branch_func_addr() only to strip the arm64 PAC/veneer prefix). */
+	uint64_t origin = faddr;
+	hook_chain_t *chain;
+	hook_t *hook;
+	hook_err_t err;
+	int i;
+
+	chain = (hook_chain_t *)hook_mem_zalloc(origin, INLINE_CHAIN);
+	if (!chain) {
+		logke("PREPARE-ONLY: hook_mem_zalloc failed\n");
+		return -HOOK_NO_MEM;
+	}
+	chain->chain_items_max = 0;
+	hook = &chain->hook;
+	hook->func_addr = faddr;
+	hook->origin_addr = origin;
+	hook->replace_addr = (uint64_t)chain->transit;
+	hook->relo_addr = (uint64_t)hook->relo_insts;
+
+	err = hook_prepare(hook);
+	logki("PREPARE-ONLY: origin=0x%llx tramp=%d relo=%d err=%d\n", origin,
+	      hook->tramp_insts_num, hook->relo_insts_num, err);
+	for (i = 0; i < hook->tramp_insts_num && i < 8; i++)
+		logki("PREPARE-ONLY: orig[%d] = 0x%08x\n", i, hook->origin_insts[i]);
+	for (i = 0; i < hook->relo_insts_num && i < 12; i++)
+		logki("PREPARE-ONLY: relo[%d] = 0x%08x\n", i, hook->relo_insts[i]);
+	logki("PREPARE-ONLY: NOT installing (argno would be %d)\n", argno);
+
+	hook_mem_free(chain);
+	return err;
+}
+#endif /* KP_LKM_HOOK_PREPARE_ONLY */
+
+/* Apply the patch right now, on the calling CPU. Only ever run from the stop_machine
+ * callback (or as a fallback when stop_machine is unavailable). */
+static int kp_hotpatch_direct(void *addrs[], uint32_t values[], int count)
 {
 	int i, start, rc;
 
@@ -193,6 +267,70 @@ int hotpatch(void *addrs[], uint32_t values[], int count)
 			return rc;
 	}
 	return 0;
+}
+
+/*
+ * stop_machine() callback: every CPU runs this with interrupts disabled, so no core can
+ * be executing the bytes being patched. Exactly one CPU does the work; the others spin
+ * until it reports done, then return. This is what kpimg's hotpatch() does, and what
+ * patching a hot function like getname_flags requires.
+ */
+struct kp_hotpatch_state {
+	void **addrs;
+	uint32_t *values;
+	int count;
+	atomic_t state; /* -1: nobody started, cpu: in progress, -2: finished */
+	int ret;
+};
+
+static int kp_hotpatch_cb(void *arg)
+{
+	struct kp_hotpatch_state *st = (struct kp_hotpatch_state *)arg;
+
+	if (atomic_cmpxchg(&st->state, -1, raw_smp_processor_id()) == -1) {
+		st->ret = kp_hotpatch_direct(st->addrs, st->values, st->count);
+		kp_hook_flush_all();
+		atomic_set(&st->state, -2);
+	} else {
+		while (atomic_read(&st->state) != -2)
+			cpu_relax();
+	}
+	return 0;
+}
+
+int hotpatch(void *addrs[], uint32_t values[], int count)
+{
+	struct kp_hotpatch_state st;
+	int rc;
+
+	if (!count)
+		return 0;
+
+	if (!kp_hook_stop_machine) {
+		/*
+		 * Loud on purpose: without stop_machine the patch races every other core that
+		 * is executing the target function, and the failure mode is a reboot with no
+		 * message.
+		 */
+		logkw("hotpatch: stop_machine unresolved; patching live code WITHOUT parking "
+		      "other CPUs (%d word(s))\n", count);
+		rc = kp_hotpatch_direct(addrs, values, count);
+		kp_hook_flush_all();
+		return rc;
+	}
+
+	st.addrs = addrs;
+	st.values = values;
+	st.count = count;
+	st.ret = 0;
+	atomic_set(&st.state, -1);
+
+	rc = kp_hook_stop_machine(kp_hotpatch_cb, &st, NULL);
+	if (rc) {
+		logke("hotpatch: stop_machine failed: %d\n", rc);
+		return rc;
+	}
+	return st.ret;
 }
 
 void flush_icache_all(void)
