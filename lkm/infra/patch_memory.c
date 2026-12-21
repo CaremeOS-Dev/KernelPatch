@@ -168,3 +168,195 @@ int kp_patch_text(void *dst, const void *src, size_t len, int flags)
 }
 
 #endif /* __aarch64__ */
+
+/*
+ * ARMv7 (32-bit) backend.
+ *
+ * set_memory_rw() does not work for the kernel image mapping on this kernel: the device
+ * reported set_memory_rw(0xc0101000, 1) -> -EINVAL. set_memory_* on arm32 operates on
+ * vmalloc-style areas, while _stext and sys_call_table live in the 1 MB section mapping
+ * built by map_lowmem(). The write permission is therefore flipped in the page table
+ * directly, which is what kpimg has always done on arm32: its hotpatch_nosync() clears
+ * AP[2] on the entry, writes, and restores the entry.
+ *
+ * The format is the ARMv7 short descriptor one, confirmed from this kernel's config:
+ * CONFIG_ARM_LPAE is not set and CONFIG_PGTABLE_LEVELS=2. With TTBCR.N == 0 one L1 table
+ * of 4096 entries covers the whole 4 GB at 1 MB per entry, so the slot for a VA is
+ * &l1[va >> 20]. A slot is either
+ *
+ *   0b01  coarse page table -> 4 KB small pages; read-only bit is L_PTE_RDONLY (bit 7)
+ *   0b10  1 MB section      -> read-only bit is AP[2] (bit 15)
+ *
+ * The L1 table is found through TTBR0, which holds its physical address, plus the linear
+ * offset PAGE_OFFSET - PHYS_OFFSET. PHYS_OFFSET is a runtime value here because the
+ * kernel is built with CONFIG_ARM_PATCH_PHYS_VIRT, so it is read from
+ * __pv_phys_pfn_offset rather than assumed.
+ */
+#ifdef __arm__
+
+#include "patch_memory.h"
+#include "symbol_resolver.h"
+
+#include <linux/compiler.h>
+#include <linux/mm.h>
+#include <linux/types.h>
+#include <linux/uaccess.h>
+#include <asm/cacheflush.h>
+#include <asm/page.h>
+
+#include "../include/kp_lkm.h"
+
+#define KP_L1_ENTRIES 4096u
+#define KP_L1_TYPE_MASK 3u
+#define KP_L1_TYPE_TABLE 1u /* entry points at an L2 coarse table */
+#define KP_L1_TYPE_SECT 2u  /* 1 MB section (or 16 MB supersection) */
+#define KP_L1_SECT_AP2 (1u << 15)
+#define KP_L2_PTE_RDONLY (1u << 7)
+#define KP_L1_BASE_MASK 0xffffc000u
+#define KP_L2_BASE_MASK 0xfffffc00u
+
+static unsigned long kp_linear_offset; /* PAGE_OFFSET - PHYS_OFFSET */
+
+static inline unsigned int kp_read_ttbr0(void)
+{
+	unsigned int v;
+	__asm__ volatile("mrc p15, 0, %0, c2, c0, 0" : "=r"(v));
+	return v;
+}
+
+static inline void kp_tlb_flush_all(void)
+{
+	__asm__ volatile("dsb sy" ::: "memory");
+	/* TLBIALL: invalidate the whole unified TLB (no ASIDs are managed here). */
+	__asm__ volatile("mcr p15, 0, %0, c8, c7, 0" ::"r"(0) : "memory");
+	__asm__ volatile("dsb sy" ::: "memory");
+	__asm__ volatile("isb" ::: "memory");
+}
+
+static inline unsigned int *kp_l1_slot(unsigned long va)
+{
+	unsigned long l1_va = (kp_read_ttbr0() & KP_L1_BASE_MASK) + kp_linear_offset;
+	return &((unsigned int *)l1_va)[(va >> 20) & (KP_L1_ENTRIES - 1)];
+}
+
+static inline unsigned int *kp_l2_slot(unsigned int l1_desc, unsigned long va)
+{
+	unsigned long l2_va = (l1_desc & KP_L2_BASE_MASK) + kp_linear_offset;
+	return &((unsigned int *)l2_va)[(va >> 12) & 0xffu];
+}
+
+int kp_patch_memory_init(void)
+{
+	unsigned long pfn_off = kp_resolve_symbol("__pv_phys_pfn_offset");
+	unsigned long phys_offset;
+	unsigned long stext = kp_resolve_symbol("_stext");
+	unsigned long sct = (unsigned long)kp_resolve_symbol("sys_call_table");
+	unsigned int *stext_slot;
+	unsigned int *sct_slot;
+
+	if (!pfn_off) {
+		logke("armv7: __pv_phys_pfn_offset not found; cannot locate the L1 table\n");
+		return -ENOENT;
+	}
+	phys_offset = (unsigned long)(*(unsigned int *)(uintptr_t)pfn_off) << PAGE_SHIFT;
+	kp_linear_offset = (unsigned long)CONFIG_PAGE_OFFSET - phys_offset;
+
+	/*
+	 * Report the descriptor type for both mapping kinds this backend cares about. If
+	 * the kernel used supersections or some other layout, these words say so instead of
+	 * the first patch failing obscurely.
+	 */
+	stext_slot = kp_l1_slot(stext);
+	sct_slot = kp_l1_slot(sct);
+	logki("patch memory ready (armv7 page-table: lin_off=0x%lx ttbr0=0x%x; "
+	      "_stext=0x%lx L1=0x%x type=%u; sys_call_table=0x%lx L1=0x%x type=%u)\n",
+	      kp_linear_offset, kp_read_ttbr0(), stext, *stext_slot,
+	      *stext_slot & KP_L1_TYPE_MASK, sct, *sct_slot, *sct_slot & KP_L1_TYPE_MASK);
+
+	if (!stext || !sct) {
+		logke("armv7: _stext or sys_call_table unresolved\n");
+		return -ENOENT;
+	}
+	return 0;
+}
+
+struct kp_write_arg {
+	const void *src;
+	size_t len;
+};
+
+static int kp_write_cb(unsigned long va, void *arg)
+{
+	struct kp_write_arg *w = (struct kp_write_arg *)arg;
+
+	if (probe_kernel_write((void *)va, w->src, w->len))
+		return -EFAULT;
+	return 0;
+}
+
+__attribute__((no_sanitize("cfi")))
+int kp_patch_text(void *dst, const void *src, size_t len, int flags)
+{
+	unsigned long va = (unsigned long)dst;
+	unsigned long page = va & PAGE_MASK;
+	unsigned long offset = va & ~PAGE_MASK;
+	struct kp_write_arg arg;
+	unsigned int *l1, l1_orig, *l2 = 0, l2_orig = 0;
+	unsigned int type;
+	int ret;
+
+	(void)flags;
+
+	if (offset + len > PAGE_SIZE) {
+		logke("armv7: patch at 0x%lx len %zu crosses a page boundary\n", va, len);
+		return -EINVAL;
+	}
+
+	l1 = kp_l1_slot(page);
+	l1_orig = *l1;
+	type = l1_orig & KP_L1_TYPE_MASK;
+
+	if (type == KP_L1_TYPE_SECT) {
+		*l1 = l1_orig & ~KP_L1_SECT_AP2; /* AP[2]=0 -> PL1 writes allowed */
+	} else if (type == KP_L1_TYPE_TABLE) {
+		l2 = kp_l2_slot(l1_orig, page);
+		l2_orig = *l2;
+		if ((l2_orig & KP_L1_TYPE_MASK) != KP_L1_TYPE_SECT) {
+			/* L2 entries are small pages: same type field value 0b10. */
+			*l2 = l2_orig & ~KP_L2_PTE_RDONLY;
+		} else {
+			logke("armv7: unexpected L2 entry 0x%x at 0x%lx\n", l2_orig, page);
+			return -EFAULT;
+		}
+	} else {
+		logke("armv7: L1 entry 0x%x at 0x%lx is not present\n", l1_orig, page);
+		return -EFAULT;
+	}
+	kp_tlb_flush_all();
+
+	arg.src = src;
+	arg.len = len;
+	ret = kp_write_cb(va, &arg);
+
+	/* Restore: this kernel runs with CONFIG_STRICT_KERNEL_RWX, so the mapping must go
+	 * back to read-only as soon as the write is done. */
+	if (l2) {
+		*l2 = l2_orig;
+	} else {
+		*l1 = l1_orig;
+	}
+	kp_tlb_flush_all();
+
+	if (ret) {
+		logke("armv7: probe_kernel_write(0x%lx, %zu) failed: %d\n", va, len, ret);
+		return ret;
+	}
+
+	/* Text patches must reach the core. flush_icache_all is not in this kernel's
+	 * kallsyms, but __flush_icache_all() is an inline in asm/cacheflush.h and covers
+	 * the whole I-cache, which is correct for code and harmless for data. */
+	__flush_icache_all();
+	return 0;
+}
+
+#endif /* __arm__ */

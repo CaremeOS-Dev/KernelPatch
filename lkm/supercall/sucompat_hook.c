@@ -27,7 +27,11 @@
 #include "../manager/manager.h"
 #include <hook.h>
 
-#define KP_EXECVE_NR __NR_execve /* 221 on arm64 */
+/* Symbolic, not a literal: <linux/unistd.h> pulls the arch table, so this is 221 on
+ * arm64 and 11 on arm32. Verified for the armv7 build by compiling a probe --
+ * (0 + 11) -- because getting this wrong hooks an unrelated syscall, which is exactly
+ * the mistake the supercall slot made with arm32 loop 45 (sys_brk). */
+#define KP_EXECVE_NR __NR_execve
 #define KP_SH_PATH SH_PATH       /* /system/bin/sh */
 
 static kp_syscall_fn_t kp_orig_execve;
@@ -35,12 +39,19 @@ static kp_syscall_fn_t kp_orig_execve;
  * module exit (otherwise rmmod leaves a branch into freed module memory). */
 static unsigned long kp_getname_flags_addr;
 
+/* Defined below with the getname_flags helpers; the execve handlers above it
+ * need it, so it is forward-declared here. */
+static const char *kp_default_sctx(uid_t uid);
+
 /* Parse the -Z <sctx> option from a SUPERCMD argv: "truncate <key> -Z <sctx>".
- * Returns a static buffer (KP's profile.scontext) or NULL if absent. */
-static const char *kp_get_supercmd_sctx(const struct pt_regs *regs)
+ * Returns a static buffer (KP's profile.scontext) or NULL if absent.
+ *
+ * Takes the argv user pointer directly rather than a struct pt_regs: arm32
+ * sys_call_table entries receive raw syscall arguments (see kp_syscall_fn_t),
+ * so the two execve handlers below have no pt_regs to share. */
+static const char *kp_get_supercmd_sctx_argv(char __user **uargv)
 {
 	static char sctx[SUPERCALL_SCONTEXT_LEN];
-	char __user **uargv = (char __user **)regs->regs[1];
 	int i;
 
 	if (!uargv)
@@ -81,12 +92,18 @@ static const char *kp_get_supercmd_sctx(const struct pt_regs *regs)
  * (truncate <key> -Z <sctx>), which is a plain root shell request that sh
  * should get with no args. Overwrites the caller's user-space filename buffer
  * and argv in place.
- * @sctx: SELinux context to switch to. */
-static long kp_redirect_to_sh(const struct pt_regs *regs, const char *what, uid_t uid,
-			      bool su_exec, bool manager_exec, const char *sctx)
+ * @sctx: SELinux context to switch to.
+ *
+ * Returns true when the caller should continue with the real execve (the user
+ * arguments were rewritten in place), false to pass through untouched. The two
+ * syscall handlers below own the only arch-specific part -- how the filename and
+ * argv user pointers are fetched from the register frame and how the original
+ * execve is called -- so the privilege/redirect logic exists once.
+ */
+static bool kp_apply_redirect(char __user *ufilename, char __user **uargv,
+			      const char *what, uid_t uid, bool su_exec,
+			      bool manager_exec, const char *sctx)
 {
-	char __user *ufilename = (char __user *)regs->regs[0];
-	char __user **uargv = (char __user **)regs->regs[1];
 	const char *target = KP_SH_PATH;
 	struct file *fp;
 	bool use_apd = false;
@@ -116,7 +133,7 @@ static long kp_redirect_to_sh(const struct pt_regs *regs, const char *what, uid_
 	/* Overwrite the filename buffer with the target path. */
 	if (copy_to_user(ufilename, target, strlen(target) + 1)) {
 		logkw("failed to overwrite filename buffer\n");
-		goto passthrough;
+		return false;
 	}
 
 	if (use_apd) {
@@ -127,37 +144,173 @@ static long kp_redirect_to_sh(const struct pt_regs *regs, const char *what, uid_
 		char __user *arg0;
 
 		sp -= strlen(LEGACY_SU_PATH) + 1;
-		sp &= 0xFFFFFFFFFFFFFFF8ULL;
+		sp &= ~(uintptr_t)7; /* 32-bit clean: 8-byte stack alignment on both arches */
 		arg0 = (char __user *)sp;
 		if (copy_to_user(arg0, LEGACY_SU_PATH, strlen(LEGACY_SU_PATH) + 1)) {
 			logkw("failed to write su argv[0]\n");
-			goto passthrough;
+			return false;
 		}
 		if (copy_to_user(&uargv[0], &arg0, sizeof(arg0))) {
 			logkw("failed to rewrite argv[0]\n");
-			goto passthrough;
+			return false;
 		}
-	} else if (su_exec && !manager_exec) {
-		/* No apd but a real su: point the exec at sh and keep argv as-is.
-		 * sh treats "-c <cmd>" naturally, so "su -c id" still runs the
-		 * command instead of dropping it. */
-		(void)uargv;
-	} else {
-		/* Manager and SUPERCMD root shells take no arguments. */
+	} else if (!(su_exec && !manager_exec)) {
+		/* Manager and SUPERCMD root shells take no arguments. Real su
+		 * without apd keeps argv as-is: sh treats "-c <cmd>" naturally,
+		 * so "su -c id" still runs the command instead of dropping it. */
 		char __user *nullp = NULL;
 		if (copy_to_user(&uargv[1], &nullp, sizeof(nullp))) {
 			logkw("failed to rewrite argv[1]\n");
-			goto passthrough;
+			return false;
 		}
 	}
 
-	return kp_orig_execve(regs);
+	return true;
+}
+
+#if !(defined(__arm__) && !defined(CONFIG_ARCH_HAS_SYSCALL_WRAPPER))
+static long kp_execve_handler(const struct pt_regs *regs)
+{
+	uid_t uid = from_kuid(current_user_ns(), current_uid());
+	char __user *ufilename = (char __user *)KP_REGS(regs)[0];
+	char __user **uargv = (char __user **)KP_REGS(regs)[1];
+	char filename[SU_PATH_MAX_LEN];
+	long flen;
+	bool su_ok, mgr_ok, is_su_bin;
+	const char *su_path, *sctx;
+
+	/* Debug: log every execve from a su-allowed/manager uid (may be chatty). */
+	if (ufilename && (kp_is_su_allow_uid(uid) || kp_is_manager_uid(uid))) {
+		flen = strncpy_from_user(filename, ufilename, sizeof(filename));
+		if (flen > 0)
+			logki("execve uid=%u path=%s (su_path=%s)\n", uid, filename, kp_su_get_path());
+		else
+			logki("execve uid=%u path=<unreadable> (su_path=%s)\n", uid, kp_su_get_path());
+	}
+
+	/* Only su-allowed / manager uids trigger the interception. */
+	mgr_ok = kp_is_manager_uid(uid);
+	su_ok = kp_is_su_allow_uid(uid);
+	if (!su_ok && !mgr_ok)
+		goto passthrough;
+
+	if (!ufilename)
+		goto passthrough;
+	flen = strncpy_from_user(filename, ufilename, sizeof(filename));
+	if (flen <= 0)
+		goto passthrough;
+
+	/* su binary: match any path an app may exec, not just the configured one.
+	 * The manager resets su_path to /system/bin/su at install, but that reset
+	 * (SUPERCALL_SU_RESET_PATH) can be missed if the manager wasn't crowned
+	 * yet, and some apps exec /system/bin/kp or a bare "su"/"kp" via PATH.
+	 * Matching all of them is what makes a granted app actually get root. */
+	su_path = kp_su_get_path();
+	is_su_bin = strcmp(filename, su_path) == 0 ||
+		    strcmp(filename, LEGACY_SU_PATH) == 0 ||
+		    strcmp(filename, SU_PATH) == 0;
+	if (!is_su_bin && (strcmp(filename, "su") == 0 || strcmp(filename, "kp") == 0))
+		is_su_bin = true;
+	if (is_su_bin) {
+		if (kp_apply_redirect(ufilename, uargv, filename, uid, true, mgr_ok,
+				      kp_default_sctx(uid)))
+			return kp_orig_execve(regs);
+		goto passthrough;
+	}
+
+	/* SUPERCMD (/system/bin/truncate): the manager builds its root shell as
+	 * "truncate <key> -Z <sctx>", and shell users run "truncate su". Both the
+	 * manager and any su-allowed uid (e.g. shell 2000) may use it. Without
+	 * this the exec falls through to the real truncate ("Needs -s") and apd
+	 * install fails every boot. */
+	if ((su_ok || mgr_ok) && strcmp(filename, SUPERCMD) == 0) {
+		sctx = kp_get_supercmd_sctx_argv(uargv);
+		if (!sctx)
+			sctx = kp_default_sctx(uid);
+		if (kp_apply_redirect(ufilename, uargv, filename, uid, false, mgr_ok, sctx))
+			return kp_orig_execve(regs);
+		goto passthrough;
+	}
 
 passthrough:
 	if (kp_orig_execve)
 		return kp_orig_execve(regs);
 	return -ENOSYS;
 }
+#else /* arm32: sys_call_table entries take the raw arguments (r0..r3) */
+/*
+ * arm32 counterpart. CONFIG_ARCH_HAS_SYSCALL_WRAPPER is off on this kernel, so
+ * sys_call_table[__NR_execve] is SyS_execve(filename, argv, envp) as declared
+ * in include/linux/syscalls.h, with the user arguments still in r0/r1/r2 -- not
+ * a pointer to struct pt_regs. Reading r0 as a pt_regs pointer is what rebooted
+ * the device on the first C1 test, so this handler must take the four raw words.
+ *
+ * Everything else is shared with the arm64 handler: kp_apply_redirect() grants
+ * the root cred, rewrites the caller's filename buffer to /system/bin/sh or
+ * /data/adb/apd, and adjusts argv; we then replay the original execve with the
+ * same user pointers (the memory they point at is what changed).
+ */
+static long kp_execve_handler(unsigned long a0, unsigned long a1, unsigned long a2,
+			      unsigned long a3)
+{
+	uid_t uid = from_kuid(current_user_ns(), current_uid());
+	char __user *ufilename = (char __user *)a0;
+	char __user **uargv = (char __user **)a1;
+	char filename[SU_PATH_MAX_LEN];
+	long flen;
+	bool su_ok, mgr_ok, is_su_bin;
+	const char *su_path, *sctx;
+
+	(void)a2; /* envp, passed through to the original execve untouched */
+	(void)a3;
+
+	if (ufilename && (kp_is_su_allow_uid(uid) || kp_is_manager_uid(uid))) {
+		flen = strncpy_from_user(filename, ufilename, sizeof(filename));
+		if (flen > 0)
+			logki("execve uid=%u path=%s (su_path=%s)\n", uid, filename, kp_su_get_path());
+		else
+			logki("execve uid=%u path=<unreadable> (su_path=%s)\n", uid, kp_su_get_path());
+	}
+
+	mgr_ok = kp_is_manager_uid(uid);
+	su_ok = kp_is_su_allow_uid(uid);
+	if (!su_ok && !mgr_ok)
+		goto passthrough;
+
+	if (!ufilename)
+		goto passthrough;
+	flen = strncpy_from_user(filename, ufilename, sizeof(filename));
+	if (flen <= 0)
+		goto passthrough;
+
+	su_path = kp_su_get_path();
+	is_su_bin = strcmp(filename, su_path) == 0 ||
+		    strcmp(filename, LEGACY_SU_PATH) == 0 ||
+		    strcmp(filename, SU_PATH) == 0;
+	if (!is_su_bin && (strcmp(filename, "su") == 0 || strcmp(filename, "kp") == 0))
+		is_su_bin = true;
+	if (is_su_bin) {
+		if (kp_apply_redirect(ufilename, uargv, filename, uid, true, mgr_ok,
+				      kp_default_sctx(uid)))
+			return kp_orig_execve(a0, a1, a2, a3);
+		goto passthrough;
+	}
+
+	if ((su_ok || mgr_ok) && strcmp(filename, SUPERCMD) == 0) {
+		sctx = kp_get_supercmd_sctx_argv(uargv);
+		if (!sctx)
+			sctx = kp_default_sctx(uid);
+		if (kp_apply_redirect(ufilename, uargv, filename, uid, false, mgr_ok, sctx))
+			return kp_orig_execve(a0, a1, a2, a3);
+		goto passthrough;
+	}
+
+passthrough:
+	if (kp_orig_execve)
+		return kp_orig_execve(a0, a1, a2, a3);
+	return -ENOSYS;
+}
+#endif
 
 /* ---- getname_flags path-probe redirect -------------------------------- */
 
@@ -220,6 +373,8 @@ static int kp_hook_getname_flags(void)
 	}
 	logki("sucompat: getname_flags at %px\n", (void *)addr);
 	kp_getname_flags_addr = addr;
+	/* The prepare-only diagnostic lives in hook_wrap() itself (kernel/base/hook.c), so
+	 * the normal call is used for every build; see KP_LKM_HOOK_PREPARE_ONLY there. */
 	return hook_wrap3((void *)addr, 0, kp_after_getname_flags, 0);
 }
 
@@ -236,78 +391,44 @@ static const char *kp_default_sctx(uid_t uid)
 	return ALL_ALLOW_SCONTEXT_MAGISK;
 }
 
-static long kp_execve_handler(const struct pt_regs *regs)
-{
-	uid_t uid = from_kuid(current_user_ns(), current_uid());
-	char __user *ufilename = (char __user *)regs->regs[0];
-	char filename[SU_PATH_MAX_LEN];
-	long flen;
-	bool su_ok, mgr_ok;
-
-	/* Debug: log every execve from a su-allowed/manager uid (may be chatty). */
-	if (ufilename && (kp_is_su_allow_uid(uid) || kp_is_manager_uid(uid))) {
-		flen = strncpy_from_user(filename, ufilename, sizeof(filename));
-		if (flen > 0)
-			logki("execve uid=%u path=%s (su_path=%s)\n", uid, filename, kp_su_get_path());
-		else
-			logki("execve uid=%u path=<unreadable> (su_path=%s)\n", uid, kp_su_get_path());
-	}
-
-	/* Only su-allowed / manager uids trigger the interception. */
-	mgr_ok = kp_is_manager_uid(uid);
-	su_ok = kp_is_su_allow_uid(uid);
-	if (!su_ok && !mgr_ok)
-		goto passthrough;
-
-	if (!ufilename)
-		goto passthrough;
-	flen = strncpy_from_user(filename, ufilename, sizeof(filename));
-	if (flen <= 0)
-		goto passthrough;
-
-	/* su binary: match any path an app may exec, not just the configured one.
-	 * The manager resets su_path to /system/bin/su at install, but that reset
-	 * (SUPERCALL_SU_RESET_PATH) can be missed if the manager wasn't crowned
-	 * yet, and some apps exec /system/bin/kp or a bare "su"/"kp" via PATH.
-	 * Matching all of them is what makes a granted app actually get root. */
-	const char *su_path = kp_su_get_path();
-	bool is_su_bin = strcmp(filename, su_path) == 0 ||
-			 strcmp(filename, LEGACY_SU_PATH) == 0 ||
-			 strcmp(filename, SU_PATH) == 0;
-	if (!is_su_bin && (strcmp(filename, "su") == 0 || strcmp(filename, "kp") == 0))
-		is_su_bin = true;
-	if (is_su_bin)
-		return kp_redirect_to_sh(regs, filename, uid, true, mgr_ok,
-					 kp_default_sctx(uid));
-
-	/* SUPERCMD (/system/bin/truncate): the manager builds its root shell as
-	 * "truncate <key> -Z <sctx>", and shell users run "truncate su". Both the
-	 * manager and any su-allowed uid (e.g. shell 2000) may use it. Without
-	 * this the exec falls through to the real truncate ("Needs -s") and apd
-	 * install fails every boot. */
-	if ((su_ok || mgr_ok) && strcmp(filename, SUPERCMD) == 0) {
-		const char *sctx = kp_get_supercmd_sctx(regs);
-		if (!sctx)
-			sctx = kp_default_sctx(uid);
-		return kp_redirect_to_sh(regs, filename, uid, false, mgr_ok, sctx);
-	}
-
-passthrough:
-	if (kp_orig_execve)
-		return kp_orig_execve(regs);
-	return -ENOSYS;
-}
-
 int kp_sucompat_hook_init(void)
 {
-	int rc = kp_syscall_hook(KP_EXECVE_NR, kp_execve_handler, &kp_orig_execve);
-	if (rc)
+	int rc = 0;
+
+	/*
+	 * Both architectures install the execve hook now. arm64 supplies a pt_regs
+	 * handler, arm32 the raw-argument one above; kp_syscall_hook() only writes
+	 * sys_call_table[__NR_execve], which is the same mechanism already proven
+	 * on this kernel by the supercall slot.
+	 *
+	 * arm32 keeps going if the write fails: the supercall path (apd su-test,
+	 * the manager's libkpatch fallback) still works without sucompat, so a
+	 * failed execve patch must not unload the whole module. arm64 keeps the
+	 * original fail-hard behaviour.
+	 */
+	rc = kp_syscall_hook(KP_EXECVE_NR, kp_execve_handler, &kp_orig_execve);
+	if (rc) {
+#if defined(__arm__) && !defined(CONFIG_ARCH_HAS_SYSCALL_WRAPPER)
+		logkw("sucompat: execve hook FAILED: %d (su falls back to the supercall path)\n", rc);
+#else
 		return rc;
-	logki("sucompat: execve hook installed (su path %s -> %s)\n", kp_su_get_path(), KP_SH_PATH);
+#endif
+	} else {
+		logki("sucompat: execve hook installed (su path %s -> %s)\n", kp_su_get_path(), KP_SH_PATH);
+	}
 
 	rc = kp_hook_getname_flags();
 	if (rc)
-		logkfd("sucompat: getname_flags hook failed: %d\n", rc);
+		/*
+		 * logkw, not logkfd: this is the path-probe hook, i.e. the part that answers
+		 * "which su" with ENOENT for untrusted uids. It is allowed to fail without
+		 * failing the load -- the execve hook above already gives working su -- but a
+		 * silent failure would show up later as "the probe does not work" with nothing
+		 * in the log. On arm32 this hook is also the one that goes through the
+		 * instruction relocator on getname_flags, so it is the most likely to differ
+		 * from arm64.
+		 */
+		logkw("sucompat: getname_flags hook FAILED: %d (su still works, path probe does not)\n", rc);
 	else
 		logki("sucompat: getname_flags hook installed\n");
 	return 0;

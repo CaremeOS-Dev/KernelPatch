@@ -18,10 +18,14 @@ This is a **framework/skeleton**. It currently:
 - answers `SUPERCALL_HELLO`, `KERNELPATCH_VER`, `KERNEL_VER`
 - grants root on `SUPERCALL_SU` via `prepare_kernel_cred(NULL)` +
   `commit_creds()`
+- loads KernelPatch Modules (`lkm/kpm`): KPM supercalls, symbol resolution via
+  kallsyms, a compat symbol table, and relocations — arm64 uses ELF64/SHT_RELA
+  (`R_AARCH64_*`), arm32 uses ELF32/SHT_REL (`R_ARM_ABS32`, `MOVW/MOVT`,
+  `CALL`/`JUMP24`; see `lkm/arm32-build/README.md`)
 
-Not implemented yet (TODO): `SUPERCALL_SU_TASK`, kpm loader, kstorage,
-allowlist persistence, SELinux scontext translabel (`commit_su` in
-`kernel/patch/common/accctl.c`), inline-hook infra, x86_64.
+Not implemented yet (TODO): `SUPERCALL_SU_TASK`, allowlist persistence,
+x86_64. (The old TODO list here was stale: kstorage, selinux scontext
+translabel, inline-hook infra and the kpm loader are implemented.)
 
 ## Prerequisites (device)
 

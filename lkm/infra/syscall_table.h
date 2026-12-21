@@ -12,7 +12,28 @@
 #include <linux/ptrace.h>
 #include <linux/types.h>
 
+/*
+ * What a sys_call_table entry looks like depends on CONFIG_ARCH_HAS_SYSCALL_WRAPPER.
+ *
+ *   arm64 (wrapper on): the entry takes `const struct pt_regs *`, and the wrapper pulls
+ *                       the arguments out of it.
+ *   arm32 (wrapper off): there is no wrapper -- include/linux/syscalls.h declares the
+ *                       sys_* functions with their real argument types, and the SWI
+ *                       vector jumps to them with the user's r0..r3 still in place.
+ *
+ * Getting this wrong is not a subtle bug: on arm32 the first "argument" is a user
+ * pointer, so a handler written for arm64 dereferences it as a struct pt_regs and the
+ * device reboots the first time the hook is called. That is exactly what happened on the
+ * first C1 test of this port.
+ *
+ * arm32 entries therefore take the first four syscall arguments directly. KernelPatch's
+ * supercall protocol only needs a0..a3, so a fixed four-argument form is enough here.
+ */
+#if defined(__arm__) && !defined(CONFIG_ARCH_HAS_SYSCALL_WRAPPER)
+typedef long (*kp_syscall_fn_t)(unsigned long, unsigned long, unsigned long, unsigned long);
+#else
 typedef long (*kp_syscall_fn_t)(const struct pt_regs *regs);
+#endif
 
 /* Resolve sys_call_table. Returns 0 on success. */
 int kp_syscall_table_init(void);

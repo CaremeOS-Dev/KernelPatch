@@ -2,9 +2,17 @@
 /*
  * Copyright (C) 2023 bmax121. All Rights Reserved.
  *
- * Ported from kernel/patch/module/relo.c. Applies AArch64 RELA relocations to
- * a loaded KPM image. The encoder comes from insn.c.
+ * Ported from kernel/patch/module/relo.c. Applies relocations to a loaded KPM
+ * image: AArch64 RELA (R_AARCH64_*, encoder from insn.c) on arm64, and ARM32
+ * SHT_REL (R_ARM_*) on armv7 -- the arm32 applier was ported from the kpimg
+ * arm32 path (kernel/patch/module/relo.c), which already had it.
  */
+#include "relo.h"
+
+#include <linux/errno.h>
+#include <linux/types.h>
+
+#if defined(__aarch64__)
 #include "insn.h"
 #include "module.h"
 
@@ -132,13 +140,13 @@ static int reloc_insn_imm(enum kp_aarch64_reloc_op op, void *place, u64 val, int
 	return 0;
 }
 
-int kp_apply_relocate(Elf64_Shdr *sechdrs, const char *strtab, unsigned int symindex,
+int kp_apply_relocate(kp_elf_shdr_t *sechdrs, const char *strtab, unsigned int symindex,
 		      unsigned int relsec, struct kp_module *me)
 {
 	return 0;
 }
 
-int kp_apply_relocate_add(Elf64_Shdr *sechdrs, const char *strtab, unsigned int symindex,
+int kp_apply_relocate_add(kp_elf_shdr_t *sechdrs, const char *strtab, unsigned int symindex,
 			  unsigned int relsec, struct kp_module *me)
 {
 	unsigned int i;
@@ -298,3 +306,196 @@ overflow:
 	pr_err("overflow in relocation type %d val %llx\n", (int)ELF64_R_TYPE(rel[i].r_info), val);
 	return -ENOEXEC;
 }
+
+#else /* !__aarch64__ : arm32 (ELF32 + SHT_REL + R_ARM_*) */
+
+#include "module.h"
+
+#include <linux/elf.h>
+#include <linux/errno.h>
+#include <linux/printk.h>
+#include <linux/types.h>
+
+/*
+ * ARM32 KPM relocations.
+ *
+ * Ported from kernel/patch/module/relo.c (the kpimg arm32 path already does
+ * this; the LKM's KPM loader had never been given the arm32 applier).
+ *
+ * A 32-bit KPM is an ELF32 ET_REL object with SHT_REL relocation sections:
+ * there is no per-entry addend, the addend is the value already in the word
+ * being patched. Measured relocation set for kpms/demo-hello built with
+ * arm-linux-gnueabi-gcc -O2 -marm -march=armv7-a -mlong-calls:
+ *
+ *   R_ARM_MOVW_ABS_NC / R_ARM_MOVT_ABS   movw/movt pair for a full 32-bit address
+ *   R_ARM_ABS32                          .word <absolute address>
+ *   R_ARM_CALL / R_ARM_JUMP24            bl/b; intra-module only (see below)
+ *   R_ARM_NONE
+ *
+ * External kernel calls MUST be built with -mlong-calls (kpms/kpm-arm32.mk):
+ * without it GCC emits `bl <kernel symbol>` (R_ARM_CALL), whose signed 24-bit
+ * word offset only reaches +/-32 MB, while a KPM lives in module_alloc memory
+ * and kernel text is hundreds of MB away. With -mlong-calls the compiler
+ * materialises the callee with movw/movt + blx rX, which the MOVW/MOVT
+ * relocations cover. Calls between functions inside the same KPM (e.g.
+ * demo-inlinehook's `bl add`) stay R_ARM_CALL and are range-checked below.
+ *
+ * ARM32 is little-endian and KPMs are built with -mno-unaligned-access, so
+ * every access below is an explicit 32-bit load/store.
+ */
+
+#define ARM_MOV_IMM4(X) (((X) >> 12) & 0xf) /* imm4  -> bits 19:16 */
+#define ARM_MOV_IMM12(X) ((X) & 0xfff)      /* imm12 -> bits 11:0  */
+
+static u32 kp_arm_ldr32(const void *p)
+{
+	u32 v;
+	__builtin_memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+static void kp_arm_str32(void *p, u32 v)
+{
+	__builtin_memcpy(p, &v, sizeof(v));
+}
+
+/*
+ * Write a full 32-bit absolute address into the MOVW/MOVT pair at @place.
+ * The compiler emits MOVW (low half) and MOVT (high half) adjacent; the
+ * relocation record can point at either instruction, so handle both orders.
+ */
+static int kp_arm_reloc_movw_movt(void *place, u32 val)
+{
+	u32 *insn = (u32 *)place;
+	u32 insn0 = kp_arm_ldr32(insn);
+
+	if ((insn0 & 0x0ff00000u) != 0x03000000u && (insn0 & 0x0ff00000u) != 0x03400000u) {
+		pr_err("kpm arm: not a MOVW/MOVT at %px: %08x\n", place, insn0);
+		return -ENOEXEC;
+	}
+
+	if ((insn0 & 0x0ff00000u) == 0x03000000u) {
+		/* At MOVW: patch it and its MOVT neighbour. */
+		u32 insn1 = kp_arm_ldr32(insn + 1);
+		if ((insn1 & 0x0ff00000u) != 0x03400000u) {
+			pr_err("kpm arm: no MOVT after MOVW at %px\n", place);
+			return -ENOEXEC;
+		}
+		kp_arm_str32(insn, (insn0 & 0xfff0f000u) | (ARM_MOV_IMM4(val) << 16) | ARM_MOV_IMM12(val));
+		kp_arm_str32(insn + 1,
+			     (insn1 & 0xfff0f000u) | (ARM_MOV_IMM4(val >> 16) << 16) |
+				     ARM_MOV_IMM12(val >> 16));
+	} else {
+		/* At MOVT: patch the MOVW before it and this one. */
+		u32 prev = kp_arm_ldr32(insn - 1);
+		if ((prev & 0x0ff00000u) != 0x03000000u) {
+			pr_err("kpm arm: no MOVW before MOVT at %px\n", place);
+			return -ENOEXEC;
+		}
+		kp_arm_str32(insn - 1, (prev & 0xfff0f000u) | (ARM_MOV_IMM4(val) << 16) | ARM_MOV_IMM12(val));
+		kp_arm_str32(insn, (insn0 & 0xfff0f000u) | (ARM_MOV_IMM4(val >> 16) << 16) |
+					   ARM_MOV_IMM12(val >> 16));
+	}
+	return 0;
+}
+
+/*
+ * SHT_REL applier for arm32 KPMs.
+ *
+ * S is the (already simplified) symbol value: simplify_symbols() has turned
+ * section-relative st_value into absolute addresses and resolved SHN_UNDEF
+ * names to kernel / compat-symbol addresses. A is the addend held in the
+ * patched location. P is the relocation site itself.
+ */
+int kp_apply_relocate(kp_elf_shdr_t *sechdrs, const char *strtab, unsigned int symindex,
+		      unsigned int relsec, struct kp_module *me)
+{
+	unsigned int i;
+	Elf_Sym *sym;
+	void *loc;
+	u32 val;
+	kp_elf_rel_t *rel = (void *)sechdrs[relsec].sh_addr;
+
+	(void)strtab;
+	(void)me;
+
+	for (i = 0; i < sechdrs[relsec].sh_size / sizeof(*rel); i++) {
+		loc = (void *)sechdrs[sechdrs[relsec].sh_info].sh_addr + rel[i].r_offset;
+		sym = (Elf_Sym *)sechdrs[symindex].sh_addr + ELF_R_SYM(rel[i].r_info);
+		val = (u32)sym->st_value;
+
+		switch (ELF_R_TYPE(rel[i].r_info)) {
+		case R_ARM_NONE:
+			break;
+
+		case R_ARM_ABS32:
+			/* (S + A) where A is the word already at the site. */
+			kp_arm_str32(loc, kp_arm_ldr32(loc) + val);
+			break;
+
+		case R_ARM_MOVW_ABS_NC:
+		case R_ARM_MOVT_ABS: {
+			int rc = kp_arm_reloc_movw_movt(loc, val);
+			if (rc)
+				return rc;
+			break;
+		}
+
+		case R_ARM_CALL:
+		case R_ARM_JUMP24:
+		case R_ARM_PC24: {
+			/*
+			 * ARM `bl` / `b` with a signed 24-bit word offset:
+			 *
+			 *      field  = S + A - P   (ARM ELF ABI)
+			 *      target = P + 8 + field  (CPU branch semantics)
+			 *
+			 * With A = -8 (what GCC emits for an unresolved `bl`,
+			 * imm24 = 0xfffffe) the branch lands exactly on S.
+			 * Caller and callee must live inside the same KPM image,
+			 * and the +/-32 MB range check enforces that.
+			 */
+			u32 insn = kp_arm_ldr32(loc);
+			s32 a = (s32)(insn << 8) >> 6; /* sign-extend imm24, then << 2 */
+			s32 field = (s32)(val + (u32)a - (u32)(unsigned long)loc);
+			s32 imm24;
+
+			if (field & 3) {
+				pr_err("kpm arm: unaligned branch relocation (field=%d) at %px\n",
+				       field, loc);
+				return -ENOEXEC;
+			}
+			imm24 = field >> 2;
+			if (imm24 < -0x800000 || imm24 > 0x7fffff) {
+				pr_err("kpm arm: branch to %08x out of +/-32MB range from %px "
+				       "(external symbol? build with -mlong-calls)\n",
+				       (unsigned)val, loc);
+				return -ENOEXEC;
+			}
+			kp_arm_str32(loc, (insn & 0xff000000u) | ((u32)imm24 & 0x00ffffffu));
+			break;
+		}
+
+		default:
+			pr_err("kpm arm: unsupported ARM relocation type %u at %px\n",
+			       (unsigned)ELF_R_TYPE(rel[i].r_info), loc);
+			return -ENOEXEC;
+		}
+	}
+	return 0;
+}
+
+int kp_apply_relocate_add(kp_elf_shdr_t *sechdrs, const char *strtab, unsigned int symindex,
+			  unsigned int relsec, struct kp_module *me)
+{
+	(void)sechdrs;
+	(void)strtab;
+	(void)symindex;
+	(void)relsec;
+	(void)me;
+	/* arm32 KPMs are SHT_REL; apply_relocations() dispatches REL to
+	 * kp_apply_relocate(). A SHT_RELA section on arm32 is a build bug. */
+	return -ENOSYS;
+}
+
+#endif /* __aarch64__ */

@@ -46,4 +46,21 @@ static inline long kp_kver(void)
 #define logkfe(fmt, ...) logke(fmt, ##__VA_ARGS__)
 #define logkfd(fmt, ...) logkd(fmt, ##__VA_ARGS__)
 
+/*
+ * Register-file access for the supercall channel.
+ *
+ * arm64 keeps the syscall argument array in `struct pt_regs.regs[]`, arm32 in
+ * `struct pt_regs.uregs[]`. Everything that reads a syscall argument through
+ * pt_regs goes through KP_REGS so a single source tree serves both, instead of
+ * duplicating each function under #ifdef. Both expand to the same "array of
+ * unsigned long", so indexing is identical after the macro.
+ */
+#if defined(__aarch64__)
+#define KP_REGS(r) ((r)->regs)
+#elif defined(__arm__)
+#define KP_REGS(r) ((r)->uregs)
+#else
+#define KP_REGS(r) ((r)->regs)
+#endif
+
 #endif /* _KP_LKM_H_ */

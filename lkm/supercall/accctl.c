@@ -46,8 +46,21 @@ struct kp_lsm_blob_sizes {
 
 static struct kp_lsm_blob_sizes *kp_selinux_blob_sizes;
 
+/*
+ * task_work_add()'s third argument changed ABI: pre-5.9 kernels take a plain
+ * `bool notify` (any nonzero means "signal/notify") and have neither
+ * `enum task_work_notify_mode` nor TWA_SIGNAL; 5.9+ takes the enum. The armv7
+ * target is Linux 5.4, the GKI LKM targets are 5.10+, so pick by kernel version
+ * -- the resolved symbol is the running kernel's own task_work_add().
+ */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
+typedef int (*kp_task_work_add_t)(struct task_struct *task, struct callback_head *work, bool notify);
+#define KP_TWA_SIGNAL true
+#else
 typedef int (*kp_task_work_add_t)(struct task_struct *task, struct callback_head *work,
 				  enum task_work_notify_mode mode);
+#define KP_TWA_SIGNAL TWA_SIGNAL
+#endif
 
 static kp_task_work_add_t kp_task_work_add;
 
@@ -292,7 +305,7 @@ int kp_task_su(pid_t pid, uid_t to_uid, const char *sctx)
 	init_task_work(&work->work, kp_task_su_workfn);
 
 	/* TWA_SIGNAL requests prompt execution when the target is in the kernel. */
-	rc = kp_task_work_add(task, &work->work, TWA_SIGNAL);
+	rc = kp_task_work_add(task, &work->work, KP_TWA_SIGNAL);
 	put_task_struct(task);
 	if (rc) {
 		kfree(work->sctx);

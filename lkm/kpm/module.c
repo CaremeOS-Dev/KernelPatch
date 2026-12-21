@@ -28,13 +28,41 @@
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
+#include <linux/version.h>
 #include <linux/vmalloc.h>
 #include <asm/cacheflush.h>
 #include <asm/tlbflush.h>
 
 #include "../include/kp_lkm.h"
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
+/*
+ * The armv7 target is Linux 5.4, which does not have copy_to_kernel_nofault()
+ * yet. probe_kernel_write() is its nofault write with the same 0 / -EFAULT
+ * convention. 5.8+ kernels (every GKI LKM target, 5.10+) keep the real helper.
+ */
+static inline int kp_copy_to_kernel_nofault(void *dst, const void *src, size_t size)
+{
+	return probe_kernel_write(dst, src, size) ? -EFAULT : 0;
+}
+#define copy_to_kernel_nofault kp_copy_to_kernel_nofault
+#endif
+
 #define SZ_128M 0x08000000
+
+/*
+ * KPM ELF machine type. arm64 KPMs are ELF64/EM_AARCH64 + SHT_RELA; arm32 KPMs
+ * are ELF32/EM_ARM + SHT_REL (built by the armv7 kptools, see kpms/kpm-arm32.mk).
+ * <asm-generic/module.h> already selects the matching Elf_* width from
+ * CONFIG_64BIT, so only the machine check and the relocation applier differ.
+ */
+#if defined(__aarch64__)
+#define KP_KPM_EMACHINE EM_AARCH64
+#define KP_KPM_ARCH_NAME "AArch64"
+#else
+#define KP_KPM_EMACHINE EM_ARM
+#define KP_KPM_ARCH_NAME "ARM32"
+#endif
 
 #define ARCH_SHF_SMALL 0
 
@@ -72,7 +100,13 @@ static struct mm_struct *kp_kpm_init_mm;
  * compiled without bti c landing pads, but GKI kernels set PTE_GP on module_alloc
  * pages, and module_alloc may return PXN pages (NX) that set_memory_x() fails to
  * flip on some builds.  Clearing PXN/UXN makes the image executable and clearing
- * GP disables BTI so every indirect call (BLR) from KPM code works. */
+ * GP disables BTI so every indirect call (BLR) from KPM code works.
+ *
+ * arm64 only: PTE_PXN / PTE_UXN / PTE_GP, p4d_offset, pud_sect and pmd_sect are all
+ * arm64 concepts. armv7 has none of them, and the KPM loader is not ported there
+ * (see kpm/relo.c), so the function compiles to an empty stub rather than being
+ * deleted -- that keeps the call sites identical on both architectures. */
+#if defined(__aarch64__)
 static void kp_clear_bti_gp(unsigned long base, unsigned long size)
 {
 	unsigned long addr, end;
@@ -115,6 +149,13 @@ static void kp_clear_bti_gp(unsigned long base, unsigned long size)
 		}
 	}
 }
+#else /* !__aarch64__ */
+static void kp_clear_bti_gp(unsigned long base, unsigned long size)
+{
+	(void)base;
+	(void)size;
+}
+#endif /* __aarch64__ */
 
 /* Tracks which allocator produced the most recent kp_malloc_exec region so
  * kp_free_exec pairs it correctly. Allocations and frees happen under
@@ -227,11 +268,18 @@ static void kp_free_exec(void *region)
 __attribute__((no_sanitize("cfi")))
 static void kp_flush_kpm_icache(void *start, size_t size)
 {
-	(void)start; (void)size; (void)kp_flush_icache_all_fn;
+	(void)start; (void)size;
+#if defined(__aarch64__)
+	(void)kp_flush_icache_all_fn;
 	dsb(ishst);
 	asm volatile("ic iallu");
 	dsb(ish);
 	isb();
+#else
+	/* armv7 has no `ic iallu`, and dsb(ishst)/isb() take different operands there.
+	 * Its equivalent is the kernel's cache-maintenance helper. */
+	__flush_icache_all();
+#endif
 }
 
 __attribute__((no_sanitize("cfi")))
@@ -504,9 +552,9 @@ static int apply_relocations(struct kp_module *mod, const struct kp_load_info *i
 		if (!(info->sechdrs[infosec].sh_flags & SHF_ALLOC))
 			continue;
 		if (info->sechdrs[i].sh_type == SHT_REL) {
-			rc = kp_apply_relocate(info->sechdrs, info->strtab, info->index.sym, i, mod);
+			rc = kp_apply_relocate((kp_elf_shdr_t *)info->sechdrs, info->strtab, info->index.sym, i, mod);
 		} else if (info->sechdrs[i].sh_type == SHT_RELA) {
-			rc = kp_apply_relocate_add(info->sechdrs, info->strtab, info->index.sym, i, mod);
+			rc = kp_apply_relocate_add((kp_elf_shdr_t *)info->sechdrs, info->strtab, info->index.sym, i, mod);
 		}
 		if (rc < 0)
 			break;
@@ -682,8 +730,9 @@ static int elf_header_check(struct kp_load_info *info)
 		return -ENOEXEC;
 	}
 	if (memcmp(info->hdr->e_ident, ELFMAG, SELFMAG) || info->hdr->e_type != ET_REL ||
-	    info->hdr->e_machine != EM_AARCH64 || info->hdr->e_shentsize != sizeof(Elf_Shdr)) {
-		set_load_error(info, "ELF header is not a supported AArch64 relocatable module");
+	    info->hdr->e_machine != KP_KPM_EMACHINE || info->hdr->e_shentsize != sizeof(Elf_Shdr)) {
+		set_load_error(info, "ELF header is not a supported " KP_KPM_ARCH_NAME
+				     " relocatable module");
 		return -ENOEXEC;
 	}
 	if (info->hdr->e_shoff >= info->len ||
@@ -773,6 +822,15 @@ int kp_kpm_safe_kallsyms_on_each_symbol(kp_kallsyms_cb_t fn, void *data)
 	if (!kp_real_kallsyms_on_each_symbol)
 		return -EOPNOTSUPP;
 
+#if !defined(__aarch64__)
+	/*
+	 * armv7: there are no BTI landing pads and no Qualcomm find_check_fn()/KCFI
+	 * check to work around -- the kernel's kallsyms_on_each_symbol() can call
+	 * the KPM callback directly. (The trampoline below writes AArch64
+	 * `bti c; b <fn>` instructions and must not run here.)
+	 */
+	return kp_real_kallsyms_on_each_symbol(fn, data);
+#else
 	if (!kp_callback_tramp || !kp_kpm_cfi_allowed_addr((unsigned long)fn))
 		return kp_real_kallsyms_on_each_symbol(fn, data);
 
@@ -790,10 +848,16 @@ int kp_kpm_safe_kallsyms_on_each_symbol(kp_kallsyms_cb_t fn, void *data)
 		pad[1] = 0;
 		slot[0] = 0xd503245f; /* bti c */
 		slot[1] = 0x14000000 | (((unsigned long)off >> 2) & 0x03ffffff); /* b <fn> */
+#if defined(__aarch64__)
 		dsb(ishst);
 		asm volatile("ic iallu");
 		dsb(ish);
 		isb();
+#else
+		/* armv7: the trampoline words were written as plain data, so the kernel's
+		 * cache-maintenance helper is what makes them visible. */
+		__flush_icache_all();
+#endif
 		spin_unlock_irqrestore(&module_lock, flags);
 	}
 
@@ -802,6 +866,7 @@ int kp_kpm_safe_kallsyms_on_each_symbol(kp_kallsyms_cb_t fn, void *data)
 		pr_emerg(KPLKM_TAG ": kallsyms safe done rc=%d\n", r);
 		return r;
 	}
+#endif /* __aarch64__ */
 }
 
 static struct kp_module *kp_find_module(const char *name)
@@ -1206,7 +1271,10 @@ int kp_kpm_init(void)
 
 	/* One RWX page to hold the bti-c trampoline for KPM kallsyms callbacks.
 	 * GKI 5.10+ module_alloc returns PAGE_KERNEL (NX), so make it executable
-	 * like the KPM images. */
+	 * like the KPM images. armv7 has neither BTI nor the KCFI/find_check_fn
+	 * callback check, so no trampoline page is needed there (see
+	 * kp_kpm_safe_kallsyms_on_each_symbol). */
+#if defined(__aarch64__)
 	kp_callback_tramp = kp_malloc_exec(PAGE_SIZE);
 	if (kp_callback_tramp) {
 		kp_callback_tramp_size = PAGE_SIZE;
@@ -1225,6 +1293,10 @@ int kp_kpm_init(void)
 	} else {
 		logkw("callback trampoline alloc failed; KPM kallsyms iteration unshielded\n");
 	}
+#else
+	kp_callback_tramp = NULL;
+	logki("armv7 KPM: kallsyms callbacks run direct (no bti/cfi trampoline needed)\n");
+#endif
 
 	kp_real_kallsyms_on_each_symbol =
 		(kp_kallsyms_on_each_symbol_t)kallsyms_lookup_name("kallsyms_on_each_symbol");
