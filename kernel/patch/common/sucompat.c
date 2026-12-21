@@ -785,15 +785,21 @@ __maybe_unused static void su_handler_arg1_ufilename_before(hook_fargs6_t *args,
  */
 static int su_comm_is_path_probe(const char *comm)
 {
-    static const char *const names[] = {
-        "which", "type", "command", "whereis", "toybox", NULL,
-    };
-
     if (!comm) return 0;
 
-    for (int i = 0; names[i]; i++) {
-        if (!strncmp(comm, names[i], strlen(names[i]))) return 1;
-    }
+    /*
+     * Compare the literals in place; do NOT put them in a
+     * `static const char *const` table.  With -fPIC such a table lands in
+     * `.data.rel.ro.local` holding link-time (low) addresses, and the ARM32
+     * kpimg blob does not relocate that section (only the syscall-name tables
+     * are fixed up with link2runtime()).  The first `which su` probe would
+     * otherwise dereference such an address in strncmp() and fault.
+     */
+    if (!strncmp(comm, "which", 5)) return 1;
+    if (!strncmp(comm, "type", 4)) return 1;
+    if (!strncmp(comm, "command", 7)) return 1;
+    if (!strncmp(comm, "whereis", 7)) return 1;
+    if (!strncmp(comm, "toybox", 6)) return 1;
     return 0;
 }
 

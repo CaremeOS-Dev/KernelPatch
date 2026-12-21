@@ -85,6 +85,19 @@ jobs:
           fi
           echo "no GOT/PLT symbols"
 
+          # Position independence, part 2: a `static const char *const` table
+          # lands in .data.rel.ro.local with link-time (low) addresses.  The
+          # blob only fixes up the syscall-name tables in .data.rel.local
+          # (syscall_init -> link2runtime), so a RELRO pointer table would be
+          # dereferenced as a low VA and fault at runtime.  The linker script
+          # asserts .data.rel.ro.local is empty; keep the ELF check too.
+          if arm-linux-gnueabi-readelf -SW kernel/kpimg-arm-full.elf | grep -qE '\.data\.rel\.ro'; then
+            echo "::error::blob has a .data.rel.ro(.local) section: const pointer table without link2runtime() fixup"
+            arm-linux-gnueabi-readelf -SW kernel/kpimg-arm-full.elf | grep -E '\.data\.rel\.ro'
+            exit 1
+          fi
+          echo "no .data.rel.ro(.local) sections"
+
           md5sum "$B" | tee kpimg-arm-full.md5
 
           # Reproducibility pin. Everything the compiler emits is deterministic;
@@ -98,14 +111,18 @@ jobs:
           # arm32 avc_denied ABI fix (a 32-bit kernel pointer is <= 0xffffffff,
           # so the state-less 8-argument ABI must be detected without a 64-bit
           # "> 0xffffffff" test; plus the A32 B/BL encoding in the rename-LSM
-          # hook scan) moved it again: 278,792 B, header 0.14.0.  Hardware
-          # re-verification is pending and the PR carries the Blob-Approved
-          # note.
+          # hook scan) moved it to 278,792 B; the follow-up removes the two
+          # `static const char *const` tables (userd.c rename-hook caller lists
+          # and sucompat.c `which su` probe names) that landed in
+          # .data.rel.ro.local with unrelocated link-time addresses and crashed
+          # the Z9 boot in android_user_init(): 278,748 B, header 0.14.0.
+          # Z9 hardware-verified (XTC Z9, 4.9.193-perf, 4.1.0 base): boots to
+          # super_log/zygote; see the Blob-Verified note in PR #8.
           cp "$B" /tmp/kpimg-masked
           dd if=/dev/zero of=/tmp/kpimg-masked bs=1 seek=24 count=24 conv=notrunc status=none
           masked=$(md5sum /tmp/kpimg-masked | cut -d' ' -f1)
           echo "compile_time-masked md5: $masked"
-          if [ "$masked" != "98b6e3d72dfafd9ca2bdf628d65a6491" ]; then
+          if [ "$masked" != "f683b97525707d0cb868af5a5d02ac40" ]; then
             echo "::error::blob differs from the pinned build outside compile_time"
             exit 1
           fi

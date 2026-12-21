@@ -173,6 +173,18 @@ SECTIONS
     }
     ASSERT(SIZEOF(.data.rel.ro) == 0, "Unexpected RELRO detected!")
 
+    /* Local const pointer tables (e.g. `static const char *const names[]`)
+     * land in .data.rel.ro.local under -fPIC, holding link-time addresses.
+     * Only the syscall-name tables in .data.rel.local are fixed up at boot
+     * (syscall_init -> link2runtime); an unrelocated pointer table in the
+     * injected blob is dereferenced as a low VA and faults.  Make that a
+     * build error instead of a boot failure. */
+    .data.rel.ro.local : {
+        *(.data.rel.ro.local)
+    }
+    ASSERT(SIZEOF(.data.rel.ro.local) == 0,
+           "Unexpected .data.rel.ro.local: const pointer table needs link2runtime() fixup!")
+
     .rel.dyn : {
         *(.rel .rel*)
     }
