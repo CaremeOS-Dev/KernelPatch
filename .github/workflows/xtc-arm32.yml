@@ -94,16 +94,18 @@ jobs:
           # variant.
           #
           # Pin history: the 0.13.9 + ARMv7-A port build was device-verified
-          # (v11..v11322); the 0.14.0 merge moved it once (c39a2e3d...); this pin
-          # is the 0.14.0 merge + su-prompt/ARMv7-A branch build (value taken
-          # from the XTC ARM32 CI run of this branch, 278,772 B, header 0.14.0).
-          # Hardware re-verification is pending and the PR carries the
-          # Blob-Approved note.
+          # (v11..v11322); the 0.14.0 merge moved it once (c39a2e3d...); the
+          # arm32 avc_denied ABI fix (a 32-bit kernel pointer is <= 0xffffffff,
+          # so the state-less 8-argument ABI must be detected without a 64-bit
+          # "> 0xffffffff" test; plus the A32 B/BL encoding in the rename-LSM
+          # hook scan) moved it again: 278,792 B, header 0.14.0.  Hardware
+          # re-verification is pending and the PR carries the Blob-Approved
+          # note.
           cp "$B" /tmp/kpimg-masked
           dd if=/dev/zero of=/tmp/kpimg-masked bs=1 seek=24 count=24 conv=notrunc status=none
           masked=$(md5sum /tmp/kpimg-masked | cut -d' ' -f1)
           echo "compile_time-masked md5: $masked"
-          if [ "$masked" != "b15b1cb3bfa3a942941cdec1da58b478" ]; then
+          if [ "$masked" != "98b6e3d72dfafd9ca2bdf628d65a6491" ]; then
             echo "::error::blob differs from the pinned build outside compile_time"
             exit 1
           fi
@@ -113,7 +115,7 @@ jobs:
           set -euo pipefail
           TARGET_COMPILE=placeholder make -C kernel hdr
           make -C tools -j"$(nproc)"
-          # kptools reads the header and must report the same version (d09).
+          # kptools reads the header and must report the same version (0.14.0 -> e00).
           got=$(./tools/kptools -i kernel/kpimg-arm-full -v)
           want=$(printf '%x' $(( (0 << 16) | (${{ steps.ver.outputs.MINOR }} << 8) | ${{ steps.ver.outputs.PATCH }} )))
           echo "kptools reports $got, expected $want"
