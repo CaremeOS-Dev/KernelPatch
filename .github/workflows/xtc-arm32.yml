@@ -116,8 +116,8 @@ jobs:
           # and sucompat.c `which su` probe names) that landed in
           # .data.rel.ro.local with unrelocated link-time addresses and crashed
           # the Z9 boot in android_user_init(): 278,748 B, header 0.14.0.
-          # Hardware re-verification is pending and the PR carries the
-          # Blob-Approved note.
+          # Z9 hardware-verified (XTC Z9, 4.9.193-perf, 4.1.0 base): boots to
+          # super_log/zygote; see the Blob-Verified note in PR #8.
           cp "$B" /tmp/kpimg-masked
           dd if=/dev/zero of=/tmp/kpimg-masked bs=1 seek=24 count=24 conv=notrunc status=none
           masked=$(md5sum /tmp/kpimg-masked | cut -d' ' -f1)
