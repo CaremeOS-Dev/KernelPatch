@@ -188,10 +188,7 @@ static int avc_denied_replace(struct selinux_state *_state, void *_ssid, void *_
                               void *_driver, void *_xperm, void *_flags, struct av_decision *_avd)
 {
     if (all_allow_sid != SECSID_NULL) {
-        u32 ssid = (u32)(u64)_ssid;
-        if ((uint64_t)_state <= 0xffffffffL) {
-            ssid = (u32)(u64)_state;
-        }
+        u32 ssid = kp_avc_denied_ssid(_state, _ssid);
         if (ssid == all_allow_sid) {
             goto allow;
         }
@@ -222,10 +219,7 @@ static int slow_avc_audit_replace(struct selinux_state *_state, void *_ssid, voi
                                   struct common_audit_data *_a)
 {
     if (all_allow_sid != SECSID_NULL) {
-        u32 ssid = (u64)_ssid;
-        if ((uint64_t)_state <= 0xffffffffL) {
-            ssid = (u64)_state;
-        }
+        u32 ssid = kp_avc_denied_ssid(_state, _ssid);
         if (ssid == all_allow_sid) {
             return 0;
         }

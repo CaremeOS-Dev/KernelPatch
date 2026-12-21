@@ -2057,34 +2057,64 @@ static int calls_directly(const char *caller_name, unsigned long callee)
 
     for (pc = caller; pc + 4 <= caller + size; pc += 4) {
         uint32_t insn = *(uint32_t *)pc;
-        // B is 0b000101 and BL is 0b100101 in bits [31:26]. Bit 31 is the link
-        // bit, so masking it out (0x7c000000) leaves 0x14000000 for both.
+#if defined(__arm__)
+        // A32: cond 1110, bits[27:25] = 101, bit 24 = link (B=0xEAxxxxxx,
+        // BL=0xEBxxxxxx); imm24 is a signed *word* offset from pc + 8.
+        if ((insn & 0xfe000000) != 0xea000000) continue;
+        int32_t imm24 = (int32_t)(insn & 0x00ffffff);
+        if (imm24 & 0x00800000) imm24 -= 0x01000000;
+        if (pc + 8 + imm24 * 4 == callee) return 1;
+#else
+        // AArch64/x86-64: B is 0b000101 and BL is 0b100101 in bits [31:26].
+        // Bit 31 is the link bit, so masking it out (0x7c000000) leaves
+        // 0x14000000 for both.
         if ((insn & 0x7c000000) != 0x14000000) continue;
         // imm26 in bits [25:0] is a signed offset in instructions. Shifting
         // left by 38 moves its sign bit to bit 63; the arithmetic shift right
         // by 36 then sign-extends it and multiplies by 4 to get bytes.
         if (pc + ((int64_t)((uint64_t)insn << 38) >> 36) == callee) return 1;
+#endif
     }
     return 0;
 }
 
-static int hook_rename_wrapper(const char *name, const char *caller_name, hook_chain5_callback after)
+/* 1 if any known caller branches directly to callee, 0 if none does, -1 if no
+ * caller could be inspected.  The wrapper sits at a different depth depending
+ * on the kernel: 5.x/6.x vfs_rename calls security_inode_rename directly,
+ * 4.x has a thin vfs_rename -> vfs_rename2 split, and LTO arm64 kernels can
+ * inline the wrapper so the out-of-line copy stays uncalled. */
+static int calls_directly_any(const char *const *caller_names, int nr_callers, unsigned long callee)
+{
+    int unknown = 0;
+
+    for (int i = 0; i < nr_callers; i++) {
+        int rc = calls_directly(caller_names[i], callee);
+        if (rc > 0) return 1;
+        if (rc < 0) unknown = 1;
+    }
+    return unknown ? -1 : 0;
+}
+
+static int hook_rename_wrapper(const char *name, const char *const *caller_names, int nr_callers,
+                               hook_chain5_callback after)
 {
     unsigned long addr = kallsyms_lookup_name(name);
     hook_err_t rc;
 
     if (!addr) return -ENOENT;
-    if (!calls_directly(caller_name, addr)) {
-        log_boot("%s is inlined into %s\n", name, caller_name);
+    if (!calls_directly_any(caller_names, nr_callers, addr)) {
+        log_boot("%s is inlined into its caller, hooking selinux_inode_rename instead\n", name);
         return -ENOENT;
     }
     rc = hook_wrap5((void *)addr, 0, after, 0);
     log_boot("hook %s rc: %d\n", name, rc);
-    return 0;
+    return rc ? -EIO : 0;
 }
 
 static void hook_rename_lsm(void)
 {
+    static const char *const path_rename_callers[] = { "do_renameat2", "vfs_rename", "vfs_rename2" };
+    static const char *const inode_rename_callers[] = { "vfs_rename", "vfs_rename2" };
     unsigned long addr;
     hook_err_t rc;
 
@@ -2094,8 +2124,14 @@ static void hook_rename_lsm(void)
         return;
     }
 
-    if (!hook_rename_wrapper("security_path_rename", "do_renameat2", after_security_path_rename)) return;
-    if (!hook_rename_wrapper("security_inode_rename", "vfs_rename", after_security_inode_rename)) return;
+    if (!hook_rename_wrapper("security_path_rename", path_rename_callers,
+                             sizeof(path_rename_callers) / sizeof(path_rename_callers[0]),
+                             after_security_path_rename))
+        return;
+    if (!hook_rename_wrapper("security_inode_rename", inode_rename_callers,
+                             sizeof(inode_rename_callers) / sizeof(inode_rename_callers[0]),
+                             after_security_inode_rename))
+        return;
 
     // Reached only through the LSM hook table, so it cannot be inlined away.
     addr = kallsyms_lookup_name("selinux_inode_rename");
