@@ -106,6 +106,9 @@ typedef struct
     int32_t _approx_addresses_or_offsets_offset;
     int32_t _approx_addresses_or_offsets_end;
     int32_t _approx_addresses_or_offsets_num;
+    // kallsyms_addresses[] only: bytes of zero (unrelocated stub) entries at the table head.
+    // The image is never rewritten, so readers of the table head add this before taking the base.
+    int32_t _zero_prefix_bytes;
     int32_t _marker_num;
 
     int32_t try_relo;
@@ -126,6 +129,7 @@ int dump_all_symbols(kallsym_t *info, char *img);
 int dump_all_ikconfig(char *img, int32_t imglen);
 int extract_ikconfig(char *img, int32_t imglen, char **out, int32_t *outlen);
 int find_ikconfig_blob(char *img, int32_t imglen, size_t *start, size_t *size);
+int find_btf_blob(char *img, int32_t imglen, size_t *start, size_t *size);
 int is_symbol_exists(kallsym_t *info, char *img, const char *symbol);
 int get_symbol_index_offset(kallsym_t *info, char *img, int32_t index);
 int get_symbol_offset_and_size(kallsym_t *info, char *img, char *symbol, int32_t *size);

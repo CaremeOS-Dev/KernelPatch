@@ -30,33 +30,23 @@
 #endif
 
 /*
- * Scratch size used by handle_supercmd()/supercmd_echo().
+ * Scratch buffers used by handle_supercmd()/supercmd_echo().
  *
- * Two hard constraints, both measured on the device:
+ * Upstream 0.14.0 moved these off the stack: both use a 4 KiB kmalloc() buffer
+ * (SUPERCMD_MSG_MAX, 256-byte stack fallback in supercmd_echo()), and
+ * kernel/patch/ksyms/misc.c now resolves the kmalloc kfunc again
+ * (__kmalloc / __kmalloc_noprof / kmalloc are matched; on the XTC 5.4 arm32
+ * target `__kmalloc` is the one in kallsyms).
  *
- *  1. ARM32 tasks get 8 KiB kernel stacks (THREAD_SIZE 8192, see current.h).
- *     These two buffers sit on ONE chain - before_execve ->
- *     handle_before_execve -> handle_supercmd -> supercmd_echo - so together
- *     they must stay far below 8 KiB once hook and syscall frames are counted.
- *     At 4 KiB each (upstream) they added up to 8 KiB of arrays and smashed the
- *     stack: the first injected rc bootstrap line (`event early-init before`,
- *     which always reaches supercmd_echo for its "report success" message) took
- *     the device down with a paging-fault storm and a corrupted console prefix
- *     (`c-392321000 ... []`).  v3 never reached supercmd_echo() - its argv
- *     helper bailed out early - so only one 4 KiB frame existed, the kernel
- *     booted, and apd never ran.
- *
- *  2. kmalloc() must NOT be used here.  This kernel's KP blob does not resolve
- *     the kmalloc kfunc, so `kmalloc(4096, KP_GFP_KERNEL)` compiled to a call
- *     through a NULL pointer (r0=0x1000 r1=0xcc0 r3=0x0, PC=0x0) and panicked
- *     right after commit_common_su.  strndup_user()/memdup_user()/kfree() are
- *     resolved on this build; kmalloc is not.
- *
- * 1 KiB per buffer keeps the whole chain near 3 KiB.  The only cost is that
- * verbose help / module-listing output is truncated, and vsnprintf always
- * terminates that safely.
+ * That matters most on AArch32, where tasks get 8 KiB kernel stacks
+ * (THREAD_SIZE 8192, see current.h): before_execve -> handle_before_execve ->
+ * handle_supercmd -> supercmd_echo is ONE call chain.  The old 4 KiB stack
+ * arrays in both frames added up to 8 KiB and smashed the stack on the first
+ * injected rc bootstrap line (`event early-init before`); the pre-0.14.0 arm32
+ * bring-up worked around it with 1 KiB stack buffers.  With kmalloc resolved,
+ * the upstream heap approach is both safe for that stack and restores full
+ * 4 KiB help/module-list output, so the workaround is gone.
  */
-#define SUPERCMD_BUF_SIZE 1024
 
 /*
  * AArch32 argv[] access, kept LOCAL to supercmd.
@@ -105,6 +95,10 @@ static inline int supercmd_set_argv(const void __user *uargv, int nr, uintptr_t 
 }
 #endif
 
+#define SUPERCMD_MSG_MAX 4096
+#define SUPERCMD_FALLBACK_LEN 256
+#define KP_GFP_KERNEL 0xcc0u /* __GFP_RECLAIM | __GFP_IO | __GFP_FS */
+
 static char *__user supercmd_str_to_user_sp(const char *data, uintptr_t *sp)
 {
     int len = strlen(data) + 1;
@@ -128,15 +122,22 @@ static void supercmd_echo(char **__user u_filename_p, char **__user uargv, uintp
 {
     supercmd_exec(u_filename_p, ECHO_PATH, sp);
 
-    /* Small stack buffer: a sibling frame lives in handle_supercmd(). */
-    char buffer[SUPERCMD_BUF_SIZE];
+    char fallback[SUPERCMD_FALLBACK_LEN];
+    int buflen = SUPERCMD_MSG_MAX;
+    char *buffer = kmalloc(SUPERCMD_MSG_MAX, KP_GFP_KERNEL);
+    if (!buffer) {
+        buffer = fallback;
+        buflen = sizeof(fallback);
+    }
+
     va_list va;
     va_start(va, fmt);
-    vsnprintf(buffer, sizeof(buffer), fmt, va);
+    vsnprintf(buffer, buflen, fmt, va);
     va_end(va);
 
     const char *__user cmd = supercmd_str_to_user_sp(ECHO_PATH, sp);
     const char *__user argv1 = supercmd_str_to_user_sp(buffer, sp);
+    if (buffer != fallback) kfree(buffer);
 
     supercmd_set_argv(*uargv, 0, (uintptr_t)cmd);
     supercmd_set_argv(*uargv, 1, (uintptr_t)argv1);
@@ -200,6 +201,25 @@ struct cmd_res
     int rc;
 };
 
+static void format_uid_list(char *buffer, int buflen, const uid_t *uids, int count)
+{
+    int offset = 0;
+
+    if (buflen <= 0) return;
+    buffer[0] = '\0';
+    for (int i = 0; i < count && offset < buflen - 1; i++) {
+        int n = snprintf(buffer + offset, buflen - offset, "%d\n", uids[i]);
+        if (n <= 0) break;
+        if (offset + n >= buflen) {
+            offset = buflen - 1;
+            break;
+        }
+        offset += n;
+    }
+    if (offset > 0 && buffer[offset - 1] == '\n') buffer[offset - 1] = '\0';
+    else buffer[offset] = '\0';
+}
+
 static void handle_cmd_sumgr(char **__user u_filename_p, const char **carr, char *buffer, int buflen,
                              struct cmd_res *cmd_res)
 {
@@ -210,20 +230,20 @@ static void handle_cmd_sumgr(char **__user u_filename_p, const char **carr, char
         unsigned long long uid = 0, to_uid = 0;
         const char *scontext = "";
         if (!carr[2] || kstrtoull(carr[2], 10, &uid)) {
-            sprintf(buffer, "illegal uid: %s", carr[2]);
+            snprintf(buffer, buflen, "illegal uid: %s", carr[2]);
             cmd_res->err_msg = buffer;
             return;
         }
         if (carr[3]) kstrtoull(carr[3], 10, &to_uid);
         if (carr[4]) scontext = carr[4];
         su_add_allow_uid(uid, to_uid, scontext);
-        sprintf(buffer, "grant %d, %d, %s", uid, to_uid, scontext);
+        snprintf(buffer, buflen, "grant %d, %d, %s", uid, to_uid, scontext);
         cmd_res->msg = buffer;
     } else if (!strcmp(sub_cmd, "revoke")) {
         const char *suid = carr[2];
         unsigned long long uid;
         if (!suid || kstrtoull(suid, 10, &uid)) {
-            sprintf(buffer, "illegal uid: %s\n", suid);
+            snprintf(buffer, buflen, "illegal uid: %s\n", suid);
             cmd_res->err_msg = buffer;
             return;
         }
@@ -231,17 +251,12 @@ static void handle_cmd_sumgr(char **__user u_filename_p, const char **carr, char
         cmd_res->msg = suid;
     } else if (!strcmp(sub_cmd, "num")) {
         int num = su_allow_uid_nums();
-        sprintf(buffer, "%d", num);
+        snprintf(buffer, buflen, "%d", num);
         cmd_res->msg = buffer;
     } else if (!strcmp(sub_cmd, "list")) {
         uid_t uids[128]; // default max size 128
-        int offset = 0;
-        buffer[0] = '\0';
         int num = su_allow_uids(0, uids, sizeof(uids) / sizeof(uids[0]));
-        for (int i = 0; i < num; i++) {
-            offset += sprintf(buffer + offset, "%d\n", uids[i]);
-        };
-        if (offset > 0) buffer[offset - 1] = '\0';
+        format_uid_list(buffer, buflen, uids, num);
         cmd_res->msg = buffer;
 
     } else if (!strcmp(sub_cmd, "profile")) {
@@ -254,7 +269,7 @@ static void handle_cmd_sumgr(char **__user u_filename_p, const char **carr, char
         cmd_res->rc = su_allow_uid_profile(0, uid, &profile);
         if (cmd_res->rc) return;
 
-        sprintf(buffer, "uid: %d, to_uid: %d, scontext: %s", profile.uid, profile.to_uid, profile.scontext);
+        snprintf(buffer, buflen, "uid: %d, to_uid: %d, scontext: %s", profile.uid, profile.to_uid, profile.scontext);
         cmd_res->msg = buffer;
 
     } else if (!strcmp(sub_cmd, "path")) {
@@ -283,7 +298,7 @@ static void handle_cmd_sumgr(char **__user u_filename_p, const char **carr, char
         } else {
             if (!carr[3]) {
                 int exclude = get_ap_mod_exclude(uid);
-                sprintf(buffer, "%d", exclude);
+                snprintf(buffer, buflen, "%d", exclude);
                 cmd_res->msg = buffer;
             } else {
                 if (carr[3][0] == '0') {
@@ -297,16 +312,11 @@ static void handle_cmd_sumgr(char **__user u_filename_p, const char **carr, char
         }
     } else if (!strcmp(sub_cmd, "exclude_list")) {
         uid_t uids[128];
-        int offset = 0;
-        buffer[0] = '\0';
         int cnt = list_ap_mod_exclude(uids, sizeof(uids) / sizeof(uids[0]));
         if (cnt < 0) {
             cmd_res->rc = cnt;
         } else {
-            for (int i = 0; i < cnt; i++) {
-                offset += sprintf(buffer + offset, "%d\n", uids[i]);
-            };
-            if (offset > 0) buffer[offset - 1] = '\0';
+            format_uid_list(buffer, buflen, uids, cnt);
             cmd_res->msg = buffer;
         }
     }
@@ -355,7 +365,7 @@ static void handle_cmd_key_auth(char **__user u_filename_p, const char *cmd, con
         if (!sub_cmd) sub_cmd = "";
         if (!strcmp("num", sub_cmd)) {
             int num = get_module_nums();
-            sprintf(buffer, "%d\n", num);
+            snprintf(buffer, buflen, "%d\n", num);
             cmd_res->msg = buffer;
         } else if (!strcmp("list", sub_cmd)) {
             list_modules(buffer, buflen);
@@ -411,8 +421,20 @@ static void handle_cmd_key_auth(char **__user u_filename_p, const char *cmd, con
     }
 }
 
+static char *supercmd_alloc_msg(struct cmd_res *cmd_res)
+{
+    char *buf = kmalloc(SUPERCMD_MSG_MAX, KP_GFP_KERNEL);
+    if (!buf) {
+        cmd_res->err_msg = "out of memory";
+        return NULL;
+    }
+    buf[0] = '\0';
+    return buf;
+}
+
 void handle_supercmd(char **__user u_filename_p, char **__user uargv)
 {
+    char *buffer = NULL;
     int is_key_auth = 0;
     int is_trusted_manager = 0;
     is_trusted_manager = is_trusted_manager_uid(current_uid());
@@ -426,8 +448,11 @@ void handle_supercmd(char **__user u_filename_p, char **__user uargv)
     struct su_profile profile = { .to_uid = 0, .scontext = "" };
 
     // auth key
-    char arg1[SUPER_KEY_LEN];
-    if (compat_strncpy_from_user(arg1, p1, sizeof(arg1)) <= 0) return;
+    // Keep two bytes beyond the configured key capacity so a key that is too
+    // long can be distinguished from a valid key ending at the boundary.
+    char arg1[SUPER_KEY_LEN + 2] = { 0 };
+    long arg1_len = compat_strncpy_from_user(arg1, p1, sizeof(arg1));
+    if (arg1_len <= 0 || arg1_len >= sizeof(arg1)) return;
 
     if (!auth_superkey(arg1)) {
         is_key_auth = 1;
@@ -511,11 +536,6 @@ void handle_supercmd(char **__user u_filename_p, char **__user uargv)
 
     struct cmd_res cmd_res = { 0 };
 
-    /* Stack, not heap - see SUPERCMD_BUF_SIZE (this build's kmalloc kfunc is
-     * unresolved, so kmalloc() here would call through a NULL pointer). */
-    char buffer[SUPERCMD_BUF_SIZE];
-    buffer[0] = '\0';
-
     // command
     const char **carr = parr + pi;
     const char *cmd = 0;
@@ -562,7 +582,9 @@ void handle_supercmd(char **__user u_filename_p, char **__user uargv)
         goto echo;
     #endif
     } else if (!strcmp("sumgr", cmd)) {
-        handle_cmd_sumgr(u_filename_p, carr, buffer, SUPERCMD_BUF_SIZE, &cmd_res);
+        buffer = supercmd_alloc_msg(&cmd_res);
+        if (!buffer) goto echo;
+        handle_cmd_sumgr(u_filename_p, carr, buffer, SUPERCMD_MSG_MAX, &cmd_res);
     } else if (!strcmp("event", cmd)) {
         if (carr[1]) {
             cmd_res.rc = report_user_event(carr[1], carr[2]);
@@ -578,7 +600,9 @@ void handle_supercmd(char **__user u_filename_p, char **__user uargv)
         cmd_res.msg = "test done...";
     } else {
         if (is_key_auth) {
-            handle_cmd_key_auth(u_filename_p, cmd, carr, buffer, SUPERCMD_BUF_SIZE, &cmd_res);
+            buffer = supercmd_alloc_msg(&cmd_res);
+            if (!buffer) goto echo;
+            handle_cmd_key_auth(u_filename_p, cmd, carr, buffer, SUPERCMD_MSG_MAX, &cmd_res);
         } else {
             cmd_res.err_msg = "invalid command or a superkey is required";
         }
@@ -590,6 +614,7 @@ echo:
     if (cmd_res.err_msg) supercmd_echo(u_filename_p, uargv, &sp, "supercmd error message: %s", cmd_res.err_msg);
 
 free:
+    kfree(buffer);
     // free args
     for (int i = 2; i < sizeof(parr) / sizeof(parr[0]); i++) {
         const char *a = parr[i];

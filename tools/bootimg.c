@@ -872,6 +872,104 @@ static int avb_preserve_metadata(const char *orig_path, uint64_t orig_offset, co
     return rc;
 }
 
+#define TAIL_SCAN_WINDOW (512u * 1024u)
+#define TAIL_ZERO_GAP_MIN (64u * 1024u)
+
+static uint32_t compute_rest_protected_end(const struct boot_img_hdr *hdr, uint32_t header_ver,
+                                           uint32_t page_size, uint32_t fmt_size,
+                                           uint32_t extracted_size, uint32_t rest_data_offset,
+                                           int has_avb, uint64_t old_vbmeta_offset,
+                                           uint64_t old_vbmeta_size, uint32_t tail_read_size)
+{
+    uint64_t end = ALIGN((uint64_t)fmt_size, (uint64_t)page_size);
+    if (hdr->second_size > 0)
+        end += ALIGN((uint64_t)hdr->second_size, (uint64_t)page_size);
+    if (extracted_size > 0)
+        end += ALIGN((uint64_t)extracted_size, (uint64_t)page_size);
+    if (header_ver == 1 || header_ver == 2) {
+        if (hdr->recovery_dtbo_size > 0)
+            end += ALIGN((uint64_t)hdr->recovery_dtbo_size, (uint64_t)page_size);
+    }
+    if (header_ver == 2 && hdr->dtb_size > 0)
+        end += ALIGN((uint64_t)hdr->dtb_size, (uint64_t)page_size);
+    if (has_avb && old_vbmeta_offset >= rest_data_offset) {
+        uint64_t avb_end = (old_vbmeta_offset - rest_data_offset) + old_vbmeta_size;
+        if (avb_end > end)
+            end = avb_end;
+    }
+    if (end > tail_read_size)
+        end = tail_read_size;
+    return (uint32_t)end;
+}
+
+/*
+ * Scan backwards up to TAIL_SCAN_WINDOW bytes from last_nz looking for trailing
+ * non-zero data separated from earlier content by at least TAIL_ZERO_GAP_MIN
+ * zero bytes. Pinning that trailer at the end of the image avoids shifting a
+ * huge middle zero gap forward when the kernel grows.
+ */
+static bool find_tail_trailer(const uint8_t *buf, uint32_t tail_read_size, uint32_t last_nz,
+                              uint32_t protected_end, uint32_t *trailer_start_out)
+{
+    if (last_nz <= protected_end || tail_read_size - last_nz > TAIL_SCAN_WINDOW)
+        return false;
+
+    uint32_t scan_floor = (last_nz > TAIL_SCAN_WINDOW) ? (last_nz - TAIL_SCAN_WINDOW) : 0;
+    if (scan_floor < protected_end)
+        scan_floor = protected_end;
+    if (last_nz - scan_floor < TAIL_ZERO_GAP_MIN && scan_floor == protected_end)
+        return false;
+
+    uint32_t cur_trailer_start = last_nz;
+    uint32_t zero_run = 0;
+    bool found = false;
+    uint32_t trailer_start = 0;
+
+    for (uint32_t i = last_nz; i > scan_floor; i--) {
+        if (buf[i - 1] != 0) {
+            cur_trailer_start = i - 1;
+            zero_run = 0;
+        } else {
+            zero_run++;
+            if (zero_run >= TAIL_ZERO_GAP_MIN && cur_trailer_start < last_nz) {
+                found = true;
+                trailer_start = cur_trailer_start;
+            }
+        }
+    }
+
+    // If a zero run began inside the window right before cur_trailer_start,
+    // check whether zeros continue past scan_floor to reach TAIL_ZERO_GAP_MIN.
+    if (zero_run > 0 && zero_run < TAIL_ZERO_GAP_MIN && cur_trailer_start < last_nz) {
+        for (uint32_t i = scan_floor; i > protected_end && zero_run < TAIL_ZERO_GAP_MIN; i--) {
+            if (buf[i - 1] != 0)
+                break;
+            zero_run++;
+        }
+        if (zero_run >= TAIL_ZERO_GAP_MIN) {
+            found = true;
+            trailer_start = cur_trailer_start;
+        }
+    }
+
+    if (!found)
+        return false;
+    *trailer_start_out = trailer_start;
+    return true;
+}
+
+static int write_zero_bytes(FILE *fp, long count)
+{
+    static const uint8_t zeros[4096] = { 0 };
+    while (count > 0) {
+        size_t chunk = (size_t)(count > (long)sizeof(zeros) ? (long)sizeof(zeros) : count);
+        if (fwrite(zeros, 1, chunk, fp) != chunk)
+            return -1;
+        count -= (long)chunk;
+    }
+    return 0;
+}
+
 int repack_bootimg_mem(const char *orig_boot_path,
                        const uint8_t *new_kernel, uint32_t new_kernel_size,
                        const char *out_boot_path) {
@@ -1008,45 +1106,7 @@ int repack_bootimg_mem(const char *orig_boot_path,
     hdr.kernel_size = final_k_size + dtb_size;
     uint32_t new_k_total_aligned = ALIGN(hdr.kernel_size, page_size);
     uint32_t checksum_aligned = ALIGN(fmt_size , page_size);
-    uint8_t *rest_buf_tmp = NULL;
-    uint8_t *rest_buf = NULL;
-    uint32_t rest_buf_offset  = 0;
-    // The tail must be longer than the footer itself: the scan below starts at
-    // rest_data_size - sizeof(avb) and has to stay inside the buffer.
-    if (rest_data_size > sizeof(avb)) {
-        // calloc so the last sizeof(avb) bytes (not read from file, they hold the
-        // separate AVB footer) are deterministic instead of heap garbage
-        rest_buf_tmp = calloc(1, rest_data_size);
-        fseek(f_orig, rest_data_offset, SEEK_SET);
-        fread(rest_buf_tmp, 1, rest_data_size-sizeof(avb), f_orig);
-        for (int32_t i = (int32_t)(rest_data_size - sizeof(avb)) - 1; i >= 0; i--) {
-            if (rest_buf_tmp[i] != 0) {
-                rest_buf_offset = (uint32_t)(i + 1);
-                break;
-            }
-        }
-        if (rest_buf_offset > rest_data_size / 3 * 2){
-            tools_logi("warning: overload size of rest data, kptools may crash,Rest data size: %u bytes, Actual used size: %u bytes\n", rest_data_size, rest_buf_offset);
-
-            rest_buf = rest_buf_tmp;
-            rest_data_size = rest_buf_offset + sizeof(avb);
-
-        }else{
-            rest_buf = malloc(rest_buf_offset);
-            memcpy(rest_buf, rest_buf_tmp, rest_buf_offset);
-            tools_logi("Rest data size: %u bytes, Actual used size: %u bytes\n", rest_data_size, rest_buf_offset);
-            rest_data_size = rest_buf_offset;
-            free(rest_buf_tmp);
-        }
-
-    }
-
-    // The tail is written verbatim, so the output keeps the original image size
-    // unless a bigger kernel pushes it past the old end of the image.
-    if (rest_buf && page_size + (long)new_k_total_aligned + rest_data_size > total_size) {
-        total_size = ALIGN(page_size + (long)new_k_total_aligned + rest_data_size, (long)page_size);
-        tools_logi("Tail no longer fits, growing image to %ld bytes\n", total_size);
-    }
+    uint32_t footer_reserve = has_avb ? (uint32_t)sizeof(avb) : 0;
 
     /*
      * Repacking only changes the padded kernel size, so everything behind the
@@ -1064,7 +1124,7 @@ int repack_bootimg_mem(const char *orig_boot_path,
         old_vbmeta_offset = avb_read_be64(avb.vbmeta_offset);
         old_vbmeta_size = avb_read_be64(avb.vbmeta_size);
         int64_t delta = (int64_t)new_k_total_aligned - (int64_t)old_k_aligned;
-        uint64_t footer_offset = (uint64_t)total_size - sizeof(avb);
+        uint64_t orig_footer_offset = (uint64_t)total_size - footer_reserve;
         uint8_t magic[4];
         const char *err = NULL;
 
@@ -1076,10 +1136,10 @@ int repack_bootimg_mem(const char *orig_boot_path,
             err = "unsupported AVB footer version";
         } else if (old_image_size < (uint64_t)page_size + old_k_aligned) {
             err = "AVB image_size does not cover the kernel";
-        } else if (old_vbmeta_offset < old_image_size || old_vbmeta_offset > footer_offset) {
+        } else if (old_vbmeta_offset < old_image_size || old_vbmeta_offset > orig_footer_offset) {
             err = "AVB vbmeta_offset points outside the image";
         } else if (old_vbmeta_size < AVB_VBMETA_MIN_SIZE ||
-                   old_vbmeta_size > footer_offset - old_vbmeta_offset) {
+                   old_vbmeta_size > orig_footer_offset - old_vbmeta_offset) {
             err = "AVB vbmeta_size does not fit the image";
         } else if (fseek(f_orig, (long)old_vbmeta_offset, SEEK_SET) != 0 ||
                    fread(magic, 1, sizeof(magic), f_orig) != sizeof(magic) ||
@@ -1092,19 +1152,115 @@ int repack_bootimg_mem(const char *orig_boot_path,
                 err = "AVB image_size would not cover the repacked kernel";
             } else if (new_vbmeta_offset < new_image_size) {
                 err = "AVB vbmeta_offset would precede the repacked image";
-            } else if (new_vbmeta_offset > footer_offset ||
-                       old_vbmeta_size > footer_offset - new_vbmeta_offset) {
-                err = "AVB metadata would not fit the repacked image";
             }
         }
 
         if (err) {
             tools_loge("%s, refusing to write a broken AVB footer\n", err);
+            if (compressed_buf) free(compressed_buf);
+            if (extracted_dtb) free(extracted_dtb);
             fclose(f_orig);
             return -5;
         }
     }
+
+    uint8_t *rest_buf_tmp = NULL;
+    uint8_t *rest_buf = NULL;
+    uint8_t *tail_buf = NULL;
+    uint32_t tail_data_len = 0;
+    uint32_t tail_reserve = 0;
+    uint32_t rest_buf_offset = 0;
+    if (rest_data_size > footer_reserve) {
+        uint32_t tail_read_size = rest_data_size - footer_reserve;
+        rest_buf_tmp = calloc(1, tail_read_size);
+        if (!rest_buf_tmp) {
+            if (compressed_buf) free(compressed_buf);
+            if (extracted_dtb) free(extracted_dtb);
+            fclose(f_orig);
+            return -3;
+        }
+        fseek(f_orig, rest_data_offset, SEEK_SET);
+        if (fread(rest_buf_tmp, 1, tail_read_size, f_orig) != tail_read_size) {
+            free(rest_buf_tmp);
+            if (compressed_buf) free(compressed_buf);
+            if (extracted_dtb) free(extracted_dtb);
+            fclose(f_orig);
+            return -3;
+        }
+        for (uint32_t i = tail_read_size; i > 0; i--) {
+            if (rest_buf_tmp[i - 1] != 0) {
+                rest_buf_offset = i;
+                break;
+            }
+        }
+
+        uint32_t trailer_start = 0;
+        uint32_t protected_end = compute_rest_protected_end(
+            &hdr, header_ver, page_size, fmt_size, extracted_size, rest_data_offset,
+            has_avb, old_vbmeta_offset, old_vbmeta_size, tail_read_size);
+        if (rest_buf_offset > 0 &&
+            find_tail_trailer(rest_buf_tmp, tail_read_size, rest_buf_offset, protected_end, &trailer_start)) {
+            tail_data_len = rest_buf_offset - trailer_start;
+            tail_reserve = tail_read_size - trailer_start;
+            tail_buf = malloc(tail_data_len);
+            if (!tail_buf) {
+                free(rest_buf_tmp);
+                if (compressed_buf) free(compressed_buf);
+                if (extracted_dtb) free(extracted_dtb);
+                fclose(f_orig);
+                return -3;
+            }
+            memcpy(tail_buf, rest_buf_tmp + trailer_start, tail_data_len);
+            tools_logi("Preserving tail trailer separately: offset=%u, size=%u bytes (tail_reserve=%u)\n",
+                       rest_data_offset + trailer_start, tail_data_len, tail_reserve);
+
+            rest_buf_offset = 0;
+            for (uint32_t i = trailer_start; i > 0; i--) {
+                if (rest_buf_tmp[i - 1] != 0) {
+                    rest_buf_offset = i;
+                    break;
+                }
+            }
+        }
+
+        if (rest_buf_offset == 0) {
+            free(rest_buf_tmp);
+            rest_data_size = 0;
+        } else if (rest_buf_offset > rest_data_size / 3 * 2) {
+            tools_logi("warning: overload size of rest data, kptools may crash,Rest data size: %u bytes, Actual used size: %u bytes\n", rest_data_size, rest_buf_offset);
+            rest_buf = rest_buf_tmp;
+            rest_data_size = rest_buf_offset;
+        } else {
+            rest_buf = malloc(rest_buf_offset);
+            if (!rest_buf) {
+                free(tail_buf);
+                free(rest_buf_tmp);
+                if (compressed_buf) free(compressed_buf);
+                if (extracted_dtb) free(extracted_dtb);
+                fclose(f_orig);
+                return -3;
+            }
+            memcpy(rest_buf, rest_buf_tmp, rest_buf_offset);
+            tools_logi("Rest data size: %u bytes, Actual used size: %u bytes\n", rest_data_size, rest_buf_offset);
+            rest_data_size = rest_buf_offset;
+            free(rest_buf_tmp);
+        }
+    } else {
+        rest_data_size = 0;
+    }
     fclose(f_orig);
+
+    // Keep the original image size unless the repacked kernel, non-zero tail,
+    // full AVB metadata (including trailing zeros), pinned trailer, or AVB footer needs more room.
+    uint64_t min_content_end = (uint64_t)page_size + (uint64_t)new_k_total_aligned + (uint64_t)rest_data_size;
+    if (has_avb && new_vbmeta_offset + old_vbmeta_size > min_content_end) {
+        min_content_end = new_vbmeta_offset + old_vbmeta_size;
+    }
+    uint64_t min_total_size = min_content_end + (uint64_t)tail_reserve + (uint64_t)footer_reserve;
+    if (min_total_size > (uint64_t)total_size) {
+        total_size = (long)ALIGN(min_total_size, (uint64_t)page_size);
+        tools_logi("Tail no longer fits, growing image to %ld bytes\n", total_size);
+    }
 
     uint32_t use_sha256 = is_sha256(hdr.id);
     int len = use_sha256 ? SHA256_BLOCK_SIZE : SHA1_BLOCK_SIZE;
@@ -1187,12 +1343,16 @@ int repack_bootimg_mem(const char *orig_boot_path,
         }
     }
     FILE *f_out = fopen(out_boot_path, "wb");
-    if (!f_out) { return -4; }
-
+    if (!f_out) {
+        if (compressed_buf) free(compressed_buf);
+        if (extracted_dtb) free(extracted_dtb);
+        if (rest_buf) free(rest_buf);
+        if (tail_buf) free(tail_buf);
+        return -4;
+    }
 
     fwrite(&hdr, sizeof(hdr), 1, f_out);
     fseek(f_out, page_size, SEEK_SET);
-
 
     fwrite(final_k_buf, 1, final_k_size, f_out);
     if (extracted_dtb) {
@@ -1200,7 +1360,11 @@ int repack_bootimg_mem(const char *orig_boot_path,
     }
     tools_logi("dtb_size=%d\n",dtb_size);
 
-    fseek(f_out, page_size + new_k_total_aligned, SEEK_SET);
+    // A seek alone does not extend the file when nothing follows the kernel.
+    if (new_k_total_aligned > hdr.kernel_size) {
+        fseek(f_out, page_size + new_k_total_aligned - 1, SEEK_SET);
+        fputc(0, f_out);
+    }
 
     if (rest_buf) {
         // write exactly the rest data; any slack up to total_size is zero-padded below
@@ -1208,31 +1372,48 @@ int repack_bootimg_mem(const char *orig_boot_path,
     }
 
     long current_pos = ftell(f_out);
-
-    //  Padding
-    //tools_logi("current_post=%d,total_size=%d\n",current_pos,total_size);
-    long footer_pos = total_size - (long)sizeof(avb);
+    long footer_pos = total_size - (long)footer_reserve;
+    long tail_pos = footer_pos - (long)tail_reserve;
     int footer_written = 0;
-    if (current_pos <= footer_pos) {
-        long padding = footer_pos - current_pos;
-        if (padding > 0) {
-            uint8_t *zero_pad = calloc(1, padding);
-            fwrite(zero_pad, 1, padding, f_out);
-            free(zero_pad);
+    if (current_pos <= tail_pos) {
+        if (write_zero_bytes(f_out, tail_pos - current_pos) != 0) {
+            fclose(f_out);
+            if (compressed_buf) free(compressed_buf);
+            if (extracted_dtb) free(extracted_dtb);
+            if (rest_buf) free(rest_buf);
+            if (tail_buf) free(tail_buf);
+            return -4;
         }
-        // Footer of the original image, copied byte for byte.  Its pointers are
-        // rewritten below, once the metadata is confirmed to be intact at its
-        // new offset.
-        fwrite(&avb, 1, sizeof(avb), f_out);
-        footer_written = 1;
+        if (tail_buf && tail_data_len > 0) {
+            fwrite(tail_buf, 1, tail_data_len, f_out);
+        }
+        long post_tail_pos = ftell(f_out);
+        if (post_tail_pos < footer_pos && write_zero_bytes(f_out, footer_pos - post_tail_pos) != 0) {
+            fclose(f_out);
+            if (compressed_buf) free(compressed_buf);
+            if (extracted_dtb) free(extracted_dtb);
+            if (rest_buf) free(rest_buf);
+            if (tail_buf) free(tail_buf);
+            return -4;
+        }
+        if (has_avb) {
+            // Footer of the original image, copied byte for byte.  Its pointers are
+            // rewritten below, once the metadata is confirmed to be intact at its
+            // new offset.
+            fwrite(&avb, 1, sizeof(avb), f_out);
+            footer_written = 1;
+        }
     } else {
-        tools_loge("Repacked image ends at %ld, no room for the AVB footer at %ld\n", current_pos, footer_pos);
+        tools_loge("Repacked image ends at %ld, no room for %s at %ld\n",
+                   current_pos, tail_buf ? "tail trailer" : (has_avb ? "the AVB footer" : "tail padding"),
+                   tail_pos);
     }
 
     fclose(f_out);
     if (compressed_buf) free(compressed_buf);
     if (extracted_dtb) free(extracted_dtb);
     if (rest_buf) free(rest_buf);
+    if (tail_buf) free(tail_buf);
 
     if (has_avb) {
         if (!footer_written) return -6;
