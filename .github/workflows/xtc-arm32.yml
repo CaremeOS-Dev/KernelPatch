@@ -87,17 +87,23 @@ jobs:
 
           md5sum "$B" | tee kpimg-arm-full.md5
 
-          # Reproducibility against the build we verified on hardware.
-          # Everything the compiler emits is deterministic; the only field that
-          # moves is the 24-byte compile_time string at 0x18..0x2F. Mask it and
-          # the blob must be bit-identical to the device-verified one -- that is
-          # the check that would have caught a debug/spin-entry variant.
+          # Reproducibility pin. Everything the compiler emits is deterministic;
+          # the only field that moves is the 24-byte compile_time string at
+          # 0x18..0x2F. Mask it and the blob must be bit-identical to the pinned
+          # build -- that is the check that would have caught a debug/spin-entry
+          # variant.
+          #
+          # Pin history: the 0.13.9 + ARMv7-A port build was device-verified
+          # (v11..v11322). This pin is the KernelPatch 0.14.0 merge + ARMv7-A
+          # port build (value taken from the XTC ARM32 CI run of the merge
+          # commit, 278,732 B, header 0.14.0); hardware re-verification is
+          # pending and the PR carries the Blob-Approved note.
           cp "$B" /tmp/kpimg-masked
           dd if=/dev/zero of=/tmp/kpimg-masked bs=1 seek=24 count=24 conv=notrunc status=none
           masked=$(md5sum /tmp/kpimg-masked | cut -d' ' -f1)
           echo "compile_time-masked md5: $masked"
-          if [ "$masked" != "7374df7788167fc583145bf0e6a22980" ]; then
-            echo "::error::blob differs from the device-verified build outside compile_time"
+          if [ "$masked" != "c39a2e3dec4790f9d84fd732cb5941c8" ]; then
+            echo "::error::blob differs from the pinned build outside compile_time"
             exit 1
           fi
 

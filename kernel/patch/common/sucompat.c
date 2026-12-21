@@ -982,22 +982,22 @@ int su_compat_init()
 
     // if (!enable) return;
 
-    rc = hook_syscalln(__NR_execve, 3, before_execve, 0, (void *)0);
+    rc = hook_syscalln_gated(__NR_execve, 3, before_execve, 0, (void *)0);
     log_boot("hook __NR_execve rc: %d\n", rc);
 
     /* Android init may execute commands through execveat().  Keep the
      * SUPERCMD/su redirection on both entry points; otherwise /system/bin/
      * truncate is executed literally and every apd bootstrap command exits
      * with status 1. */
-    rc = hook_syscalln(__NR_execveat, 5, before_execveat, 0, (void *)0);
+    rc = hook_syscalln_gated(__NR_execveat, 5, before_execveat, 0, (void *)0);
     log_boot("hook __NR_execveat rc: %d\n", rc);
 
     // __NR_execve 11
-    rc = hook_compat_syscalln(11, 3, before_execve, 0, (void *)1);
+    rc = hook_compat_syscalln_gated(11, 3, before_execve, 0, (void *)1);
     log_boot("hook 32 __NR_execve rc: %d\n", rc);
 
     // __NR_execveat 387 on arm64 compat
-    rc = hook_compat_syscalln(387, 5, before_execveat, 0, (void *)1);
+    rc = hook_compat_syscalln_gated(387, 5, before_execveat, 0, (void *)1);
     log_boot("hook 32 __NR_execveat rc: %d\n", rc);
 
     /* REGRESSION FIX (v11 -> 0.13.9): the merge extracted the getname_flags

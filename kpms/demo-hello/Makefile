@@ -7,6 +7,10 @@ ifndef KP_DIR
 endif
 
 CC = $(TARGET_COMPILE)gcc
+LD = $(TARGET_COMPILE)ld
+CFLAGS += -nostdinc
+CFLAGS += -fno-pic -fno-PIC -fno-pie -fno-stack-protector
+CFLAGS += -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions
 
 ifeq ($(TARGET_COMPILE),arm-linux-gnueabi-)
     # ---- XTC Z9 / MSM8937 AArch32 target -------------------------------
@@ -32,7 +36,7 @@ hello.kpm: ${objs}
 	${CC} -r -o $@ $^
 
 %.o: %.c
-	${CC} $(CFLAGS) $(CFLAGS_LOCAL) $(INCLUDE_FLAGS) $(LDSCRIPT) -c -o $@ $<
+	${CC} $(CFLAGS) $(CFLAGS_LOCAL) $(INCLUDE_FLAGS) $(LDSCRIPT) -c -O2 -o $@ $<
 
 .PHONY: clean
 clean:
