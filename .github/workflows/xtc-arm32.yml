@@ -94,15 +94,16 @@ jobs:
           # variant.
           #
           # Pin history: the 0.13.9 + ARMv7-A port build was device-verified
-          # (v11..v11322). This pin is the KernelPatch 0.14.0 merge + ARMv7-A
-          # port build (value taken from the XTC ARM32 CI run of the merge
-          # commit, 278,732 B, header 0.14.0); hardware re-verification is
-          # pending and the PR carries the Blob-Approved note.
+          # (v11..v11322); the 0.14.0 merge moved it once (c39a2e3d...); this pin
+          # is the 0.14.0 merge + su-prompt/ARMv7-A branch build (value taken
+          # from the XTC ARM32 CI run of this branch, 278,772 B, header 0.14.0).
+          # Hardware re-verification is pending and the PR carries the
+          # Blob-Approved note.
           cp "$B" /tmp/kpimg-masked
           dd if=/dev/zero of=/tmp/kpimg-masked bs=1 seek=24 count=24 conv=notrunc status=none
           masked=$(md5sum /tmp/kpimg-masked | cut -d' ' -f1)
           echo "compile_time-masked md5: $masked"
-          if [ "$masked" != "c39a2e3dec4790f9d84fd732cb5941c8" ]; then
+          if [ "$masked" != "b15b1cb3bfa3a942941cdec1da58b478" ]; then
             echo "::error::blob differs from the pinned build outside compile_time"
             exit 1
           fi
