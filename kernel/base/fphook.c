@@ -268,11 +268,13 @@ hook_err_t fp_hook_wrap(uintptr_t fp_addr, int32_t argno, void *before, void *af
             }
             dsb(ish);
             chain->states[i] = CHAIN_ITEM_STATE_READY;
-            logkv("Wrap func pointer add: %llx, %llx, %llx successed\n", chain->hook.fp_addr, before, after);
+            logkv("Wrap func pointer add: %llx, %llx, %llx successed\n", (unsigned long long)chain->hook.fp_addr,
+                  (unsigned long long)(unsigned long)before, (unsigned long long)(unsigned long)after);
             return HOOK_NO_ERR;
         }
     }
-    logkv("Wrap func pointer add: %llx, %llx, %llx failed\n", chain->hook.fp_addr, before, after);
+    logkv("Wrap func pointer add: %llx, %llx, %llx failed\n", (unsigned long long)chain->hook.fp_addr,
+          (unsigned long long)(unsigned long)before, (unsigned long long)(unsigned long)after);
     return -HOOK_CHAIN_FULL;
 }
 KP_EXPORT_SYMBOL(fp_hook_wrap);
@@ -295,7 +297,8 @@ void fp_hook_unwrap(uintptr_t fp_addr, void *before, void *after)
                 break;
             }
     }
-    logkv("Wrap func pointer remove: %llx, %llx, %llx\n", chain->hook.fp_addr, before, after);
+    logkv("Wrap func pointer remove: %llx, %llx, %llx\n", (unsigned long long)chain->hook.fp_addr,
+          (unsigned long long)(unsigned long)before, (unsigned long long)(unsigned long)after);
 
     for (int i = 0; i < FP_HOOK_CHAIN_NUM; i++) {
         if (chain->states[i] != CHAIN_ITEM_STATE_EMPTY) return;
@@ -303,6 +306,7 @@ void fp_hook_unwrap(uintptr_t fp_addr, void *before, void *after)
     fp_unhook(chain->hook.fp_addr, (void *)chain->hook.origin_fp);
     // todo: unsafe
     hook_mem_free(chain);
-    logkv("Unwrap func pointer: %llx, %llx, %llx\n", fp_addr, before, after);
+    logkv("Unwrap func pointer: %llx, %llx, %llx\n", (unsigned long long)fp_addr,
+          (unsigned long long)(unsigned long)before, (unsigned long long)(unsigned long)after);
 }
 KP_EXPORT_SYMBOL(fp_hook_unwrap);

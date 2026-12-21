@@ -55,7 +55,7 @@ int android_sepolicy_flags_fix()
         hook_err_t err = hook_wrap2((void *)policydb_write_addr, before_policydb_write, after_policydb_write, 0);
 
         if (unlikely(err != HOOK_NO_ERR)) {
-            log_boot("hook policydb_write_addr: %llx, error: %d\n", policydb_write_addr, err);
+            log_boot("hook policydb_write_addr: %llx, error: %d\n", (unsigned long long)policydb_write_addr, err);
             return -1;
         }
     }
