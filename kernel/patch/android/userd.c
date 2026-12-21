@@ -2082,12 +2082,22 @@ static int calls_directly(const char *caller_name, unsigned long callee)
  * caller could be inspected.  The wrapper sits at a different depth depending
  * on the kernel: 5.x/6.x vfs_rename calls security_inode_rename directly,
  * 4.x has a thin vfs_rename -> vfs_rename2 split, and LTO arm64 kernels can
- * inline the wrapper so the out-of-line copy stays uncalled. */
-static int calls_directly_any(const char *const *caller_names, int nr_callers, unsigned long callee)
+ * inline the wrapper so the out-of-line copy stays uncalled.
+ *
+ * The caller names are passed as plain literal arguments, NOT through a
+ * `static const char *const` table.  With -fPIC such a table lands in
+ * `.data.rel.ro.local` with link-time (low) addresses; the ARM32 kpimg blob
+ * only fixes up the syscall-name tables with link2runtime(), so reading the
+ * entries would pass 0x2xxxx to kallsyms_lookup_name() during
+ * android_user_init() and fault before the kernel could save any log. */
+static int calls_directly_any(const char *caller_a, const char *caller_b, const char *caller_c,
+                              unsigned long callee)
 {
+    const char *caller_names[3] = { caller_a, caller_b, caller_c };
     int unknown = 0;
 
-    for (int i = 0; i < nr_callers; i++) {
+    for (int i = 0; i < 3; i++) {
+        if (!caller_names[i]) continue;
         int rc = calls_directly(caller_names[i], callee);
         if (rc > 0) return 1;
         if (rc < 0) unknown = 1;
@@ -2095,14 +2105,14 @@ static int calls_directly_any(const char *const *caller_names, int nr_callers, u
     return unknown ? -1 : 0;
 }
 
-static int hook_rename_wrapper(const char *name, const char *const *caller_names, int nr_callers,
-                               hook_chain5_callback after)
+static int hook_rename_wrapper(const char *name, const char *caller_a, const char *caller_b,
+                               const char *caller_c, hook_chain5_callback after)
 {
     unsigned long addr = kallsyms_lookup_name(name);
     hook_err_t rc;
 
     if (!addr) return -ENOENT;
-    if (!calls_directly_any(caller_names, nr_callers, addr)) {
+    if (!calls_directly_any(caller_a, caller_b, caller_c, addr)) {
         log_boot("%s is inlined into its caller, hooking selinux_inode_rename instead\n", name);
         return -ENOENT;
     }
@@ -2113,8 +2123,6 @@ static int hook_rename_wrapper(const char *name, const char *const *caller_names
 
 static void hook_rename_lsm(void)
 {
-    static const char *const path_rename_callers[] = { "do_renameat2", "vfs_rename", "vfs_rename2" };
-    static const char *const inode_rename_callers[] = { "vfs_rename", "vfs_rename2" };
     unsigned long addr;
     hook_err_t rc;
 
@@ -2124,12 +2132,10 @@ static void hook_rename_lsm(void)
         return;
     }
 
-    if (!hook_rename_wrapper("security_path_rename", path_rename_callers,
-                             sizeof(path_rename_callers) / sizeof(path_rename_callers[0]),
+    if (!hook_rename_wrapper("security_path_rename", "do_renameat2", "vfs_rename", "vfs_rename2",
                              after_security_path_rename))
         return;
-    if (!hook_rename_wrapper("security_inode_rename", inode_rename_callers,
-                             sizeof(inode_rename_callers) / sizeof(inode_rename_callers[0]),
+    if (!hook_rename_wrapper("security_inode_rename", "vfs_rename", "vfs_rename2", 0,
                              after_security_inode_rename))
         return;
 
