@@ -334,6 +334,8 @@ int print_kp_image_info_path(const char *kpimg_path)
  */
 static void restore_header_image_size(char *kimg, int kimg_len, const preset_t *preset)
 {
+    /* Never touch a 32-bit ARM Image: its bytes at 0x10 are stext code. */
+    if (is_arm32_kernel_image(kimg, kimg_len)) return;
     if (kimg_len < ARM64_HDR_IMAGE_SIZE + 8) return;
     uint64_t orig = u64le(preset->setup.kernel_size);
     uint64_t cur;
@@ -885,9 +887,19 @@ int patch_update_img_buf(const char *kimg, int kimg_len, const char *kpimg_path,
     // image_size bytes free, so a bootloader may put the DTB or initramfs exactly
     // there and the copy would overwrite it. Declare the copy as part of the image.
     // kpimg_len covers the start image, which is kpimg minus its setup prefix.
-    int image_size = align_ceil(start_offset + kpimg_len + extra_size, SZ_4K);
-    tools_logi("image_size: 0x%x -> 0x%x\n", kinfo->kernel_size, image_size);
-    kernel_resize(kinfo, out_kernel_file.kimg, image_size);
+    //
+    // arm32: there is no arm64 header to declare it in. offset 0x10 of a 32-bit
+    // Image is the 5th stext instruction (e.g. bic/orr r9, ...), so writing
+    // image_size there corrupts the entry code. The 32-bit loader takes the
+    // placement from setup.kernel_size (extended to the .bss end + guard) and
+    // setup.start_offset, which are written below.
+    if (kinfo->is_arm32) {
+        tools_logi("arm32: no header image_size; layout end 0x%x, start_offset 0x%x\n", out_all_len, start_offset);
+    } else {
+        int image_size = align_ceil(start_offset + kpimg_len + extra_size, SZ_4K);
+        tools_logi("image_size: 0x%x -> 0x%x\n", kinfo->kernel_size, image_size);
+        kernel_resize(kinfo, out_kernel_file.kimg, image_size);
+    }
 
     // set preset
     preset_t *preset = (preset_t *)(out_kernel_file.kimg + align_kimg_len);

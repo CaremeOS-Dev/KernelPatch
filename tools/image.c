@@ -131,6 +131,10 @@ int32_t get_kernel_info(kernel_info_t *kinfo, const char *img, int32_t imglen)
 
 int32_t kernel_resize(kernel_info_t *kinfo, char *img, int32_t size)
 {
+    /* A 32-bit ARM Image has no arm64 header: offset 0x10 is live stext code
+     * (e.g. the CPU-mode setup instructions), not an image_size field. The
+     * arm32 loader takes the placement from setup.kernel_size / start_offset. */
+    if (kinfo->is_arm32) return 0;
     arm64_hdr_t *khdr = (arm64_hdr_t *)img;
     uint64_t ksize = size;
     if (is_be() ^ kinfo->is_be) ksize = u64swp(size);
