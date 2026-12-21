@@ -72,6 +72,7 @@ static struct kp_kpm_task_struct_offset kp_kpm_task_struct_offset = {
 	.active_mm_offset = offsetof(struct task_struct, active_mm),
 };
 
+#if defined(__aarch64__)
 static u64 *kp_kpm_pgtable_entry(u64 pgd_addr, u64 va)
 {
 	pgd_t *pgd = (pgd_t *)pgd_addr + pgd_index(va);
@@ -98,6 +99,30 @@ static u64 *kp_kpm_pgtable_entry(u64 pgd_addr, u64 va)
 	pte = pte_offset_kernel(pmd, va);
 	return pte ? (u64 *)pte : NULL;
 }
+#else
+/*
+ * armv7 (CONFIG_ARM_LPAE=n, CONFIG_PGTABLE_LEVELS=2): a single short-descriptor
+ * L1 table of 4096 4-byte entries, 1 MB each. Mirrors kpimg's arm32
+ * pgtable_entry(): the caller gets the L1 slot for @va. @pgd_addr is the L1
+ * base VA; 0 means the live kernel table, which for kernel VAs is init_mm.pgd
+ * (swapper_pg_dir, the table TTBR0 is programmed with on this kernel).
+ */
+static u64 *kp_kpm_pgtable_entry(u64 pgd_addr, u64 va)
+{
+	unsigned long base;
+	struct mm_struct *mm;
+
+	if (pgd_addr) {
+		base = (unsigned long)pgd_addr;
+	} else {
+		mm = (struct mm_struct *)kallsyms_lookup_name("init_mm");
+		if (!mm || !mm->pgd)
+			return NULL;
+		base = (unsigned long)mm->pgd;
+	}
+	return (u64 *)(base + ((va >> 20) & 0xfffUL) * sizeof(unsigned long));
+}
+#endif
 
 __attribute__((no_sanitize("cfi")))
 static int kp_kpm_printk(const char *fmt, ...)

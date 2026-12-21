@@ -35,6 +35,20 @@
 
 #define SZ_128M 0x08000000
 
+/*
+ * KPM ELF machine type. arm64 KPMs are ELF64/EM_AARCH64 + SHT_RELA; arm32 KPMs
+ * are ELF32/EM_ARM + SHT_REL (built by the armv7 kptools, see kpms/kpm-arm32.mk).
+ * <asm-generic/module.h> already selects the matching Elf_* width from
+ * CONFIG_64BIT, so only the machine check and the relocation applier differ.
+ */
+#if defined(__aarch64__)
+#define KP_KPM_EMACHINE EM_AARCH64
+#define KP_KPM_ARCH_NAME "AArch64"
+#else
+#define KP_KPM_EMACHINE EM_ARM
+#define KP_KPM_ARCH_NAME "ARM32"
+#endif
+
 #define ARCH_SHF_SMALL 0
 
 /* arm64 PTE permission bits. PXN (bit53) / UXN (bit54) gate execution;
@@ -620,8 +634,9 @@ static int elf_header_check(struct kp_load_info *info)
 		return -ENOEXEC;
 	}
 	if (memcmp(info->hdr->e_ident, ELFMAG, SELFMAG) || info->hdr->e_type != ET_REL ||
-	    info->hdr->e_machine != EM_AARCH64 || info->hdr->e_shentsize != sizeof(Elf_Shdr)) {
-		set_load_error(info, "ELF header is not a supported AArch64 relocatable module");
+	    info->hdr->e_machine != KP_KPM_EMACHINE || info->hdr->e_shentsize != sizeof(Elf_Shdr)) {
+		set_load_error(info, "ELF header is not a supported " KP_KPM_ARCH_NAME
+				     " relocatable module");
 		return -ENOEXEC;
 	}
 	if (info->hdr->e_shoff >= info->len ||
@@ -711,6 +726,15 @@ int kp_kpm_safe_kallsyms_on_each_symbol(kp_kallsyms_cb_t fn, void *data)
 	if (!kp_real_kallsyms_on_each_symbol)
 		return -EOPNOTSUPP;
 
+#if !defined(__aarch64__)
+	/*
+	 * armv7: there are no BTI landing pads and no Qualcomm find_check_fn()/KCFI
+	 * check to work around -- the kernel's kallsyms_on_each_symbol() can call
+	 * the KPM callback directly. (The trampoline below writes AArch64
+	 * `bti c; b <fn>` instructions and must not run here.)
+	 */
+	return kp_real_kallsyms_on_each_symbol(fn, data);
+#else
 	if (!kp_callback_tramp || !kp_kpm_cfi_allowed_addr((unsigned long)fn))
 		return kp_real_kallsyms_on_each_symbol(fn, data);
 
@@ -746,6 +770,7 @@ int kp_kpm_safe_kallsyms_on_each_symbol(kp_kallsyms_cb_t fn, void *data)
 		pr_emerg(KPLKM_TAG ": kallsyms safe done rc=%d\n", r);
 		return r;
 	}
+#endif /* __aarch64__ */
 }
 
 static struct kp_module *kp_find_module(const char *name)
@@ -1150,7 +1175,10 @@ int kp_kpm_init(void)
 
 	/* One RWX page to hold the bti-c trampoline for KPM kallsyms callbacks.
 	 * GKI 5.10+ module_alloc returns PAGE_KERNEL (NX), so make it executable
-	 * like the KPM images. */
+	 * like the KPM images. armv7 has neither BTI nor the KCFI/find_check_fn
+	 * callback check, so no trampoline page is needed there (see
+	 * kp_kpm_safe_kallsyms_on_each_symbol). */
+#if defined(__aarch64__)
 	kp_callback_tramp = kp_malloc_exec(PAGE_SIZE);
 	if (kp_callback_tramp) {
 		kp_callback_tramp_size = PAGE_SIZE;
@@ -1166,6 +1194,10 @@ int kp_kpm_init(void)
 	} else {
 		logkw("callback trampoline alloc failed; KPM kallsyms iteration unshielded\n");
 	}
+#else
+	kp_callback_tramp = NULL;
+	logki("armv7 KPM: kallsyms callbacks run direct (no bti/cfi trampoline needed)\n");
+#endif
 
 	kp_real_kallsyms_on_each_symbol =
 		(kp_kallsyms_on_each_symbol_t)kallsyms_lookup_name("kallsyms_on_each_symbol");

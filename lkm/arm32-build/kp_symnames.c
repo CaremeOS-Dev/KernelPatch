@@ -42,6 +42,12 @@ const char kp_resolved_symbol_names[] =
 	"O:set_memory_nx\0"
 	"O:patch_text\0"
 	"O:module_memfree\0"
+	/*
+	 * Code patching must park the other CPUs (stop_machine) -- without it a patch of a
+	 * hot function races every core that is executing it. Optional only in the sense
+	 * that the module still loads without it and says so; inline hooks are unsafe then.
+	 */
+	"O:stop_machine\0"
 	"O:flush_icache_all\0"
 	"O:_stext\0"
 	"O:_etext\0"

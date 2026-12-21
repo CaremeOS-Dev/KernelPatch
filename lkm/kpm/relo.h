@@ -2,38 +2,27 @@
 #ifndef _KP_LKM_KPM_RELO_H_
 #define _KP_LKM_KPM_RELO_H_
 
+#include <asm-generic/module.h> /* Elf_Shdr/Elf_Sym: Elf32_* on arm32, Elf64_* on arm64 */
 #include <linux/elf.h>
 #include <linux/types.h>
 
 struct kp_module;
 
 /*
- * The KPM loader's interfaces are written against Elf64, because a KPM is an ELF64
- * object on arm64. arch/arm's <linux/elf.h> only emits the 32-bit ELF types, so on
- * armv7 Elf64_Shdr does not exist at all.
+ * Width aliases for the KPM loader.
  *
- * The armv7 relocation engine is not ported (see relo.c: it would need an Elf32_Rel
- * decoder with R_ARM_* types, which is a different piece of work), so the type only
- * has to exist for the prototypes -- nothing dereferences it on that path. Defining
- * a same-size placeholder keeps one header declaration valid on both architectures
- * instead of duplicating every call site behind #ifdef.
+ * <asm-generic/module.h> picks the ELF width from CONFIG_64BIT: arm64 gets
+ * Elf64_*, arm32 (CONFIG_64BIT off) gets Elf32_*. The loader's layout/symbol
+ * code is written against these aliases, so it works on both widths unchanged.
+ * Only the relocation applier differs: arm64 KPMs are ELF64 + SHT_RELA with
+ * R_AARCH64_*, arm32 KPMs are ELF32 + SHT_REL with R_ARM_*. Each architecture
+ * implements its own behind kp_apply_relocate() / kp_apply_relocate_add().
  */
-#if defined(__aarch64__)
-typedef Elf64_Shdr kp_elf_shdr_t;
-#else
-typedef struct {
-	Elf32_Word sh_name;
-	Elf32_Word sh_type;
-	Elf32_Word sh_flags;
-	Elf32_Word sh_addr;
-	Elf32_Word sh_offset;
-	Elf32_Word sh_size;
-	Elf32_Word sh_link;
-	Elf32_Word sh_info;
-	Elf32_Word sh_addralign;
-	Elf32_Word sh_entsize;
-	Elf32_Word _pad[6]; /* Elf64_Shdr is 64 bytes; keep the sizes alike */
-} kp_elf_shdr_t;
+typedef Elf_Shdr kp_elf_shdr_t;
+typedef Elf_Sym kp_elf_sym_t;
+
+#if !defined(__aarch64__)
+typedef Elf32_Rel kp_elf_rel_t;
 #endif
 
 int kp_apply_relocate(kp_elf_shdr_t *sechdrs, const char *strtab, unsigned int symindex,

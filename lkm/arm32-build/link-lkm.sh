@@ -1,10 +1,11 @@
 #!/bin/bash
-# Link the armv7 KernelPatch LKM: compile every non-kpm source plus the entry object,
+# Link the armv7 KernelPatch LKM: compile every source plus the entry object,
 # then relocatable-link them into a single .ko and report what is still unresolved.
 #
-# kpm/ is excluded on purpose: it is the loader for external .kpm modules and its
-# relocation tables are arm64-specific (R_AARCH64_*). The jailbreak path this round
-# needs (supercall + su + sucompat hooks) does not go through it.
+# lkm/kpm/ is part of the link now: the KPM loader has an arm32 ELF32/SHT_REL
+# relocation applier (R_ARM_ABS32, MOVW/MOVT, CALL/JUMP24, PC24) and the KPM
+# compat symbols are provided on armv7 too, so jailbreak-mode APatch can load
+# armv7 .kpm modules. kp_kpm_stub.c is no longer compiled.
 set -e
 KH=${KH:-/tmp/kH12}
 LKM="/mnt/e/Apatch For XTC/port/kp-sync/lkm"
@@ -43,9 +44,8 @@ ok=0
 fail=0
 while IFS= read -r src; do
     case "$src" in
-        */kpm/*) continue ;;
-        # This directory holds the build chain itself (the entry object, the KPM stub
-        # and the symbol-name table). They are compiled below as explicit extras, so
+        # This directory holds the build chain itself (the entry object and the
+        # symbol-name table). They are compiled below as explicit extras, so
         # picking them up here as ordinary sources would define everything twice and
         # fail the link.
         */arm32-build/*) continue ;;
@@ -63,7 +63,7 @@ while IFS= read -r src; do
 done < <(find "$LKM" -name '*.c' | sort)
 
 # entry object
-for extra in kp_lkm_mod.c kp_kpm_stub.c kp_symnames.c; do
+for extra in kp_lkm_mod.c kp_symnames.c; do
     if $CC "${CFLAGS[@]}" -c "$SRC/$extra" -o "$OUT/${extra%.c}.o" 2>"$OUT/${extra%.c}.err"; then
         objs+=("$OUT/${extra%.c}.o")
         ok=$((ok + 1))

@@ -51,8 +51,25 @@ EXTRA_DEFS=-DKP_LKM_PROBE_ONLY=1       OUT=/tmp/pb OUTKO=/tmp/pb.ko KH=/tmp/kH b
 - `KP_REGS()` 屏蔽 `pt_regs.regs`(arm64) 与 `.uregs`(arm32) 的差异
 - `kp_symnames.c` 把运行时解析的符号清单编进 `.kp_symnames` 段，供 apd 的
   `ksym-check` 预检读取，避免清单与调用点脱节
+- `lkm/kpm/`（KPM 加载器）也编入 armv7：
+  - `relo.c` 的 arm32 分支用 `Elf32_Rel`（SHT_REL，addend 在被打补丁的字里）实现
+    `R_ARM_ABS32` / `R_ARM_MOVW_ABS_NC` / `R_ARM_MOVT_ABS` / `R_ARM_CALL` /
+    `R_ARM_JUMP24` / `R_ARM_PC24`，并保留 +/-32MB 分支范围检查（外部内核调用必须
+    `-mlong-calls`，见 `kpms/kpm-arm32.mk`）
+  - `module.c` 按 `EM_ARM` 校验 ELF、用 `module_alloc`+`set_memory_x`+`__flush_icache_all`
+    装载 KPM；arm32 无 BTI/KCFI，跳过 arm64 的 `bti c` trampoline（`kallsyms_on_each_symbol`
+    直接回调）
+  - `symbols.c` 的兼容符号表在 armv7 上同样可用；`pgtable_entry` 按 2 级短描述符
+    返回 L1 槽位（与 kpimg 的 arm32 `pgtable_entry` 同语义）
+  - KPM 侧用 armv7 的 `kptools` 打包（`KP_KPM_ELF32=1` → ELF32/EM_ARM/SHT_REL），
+    示例见 `kpms/demo-hello` 的 `TARGET_COMPILE=arm-linux-gnueabi-`
 
 ## 已知限制
 
-`kpm/relo.c` 的重定位引擎是 AArch64 专用，armv7 上返回 `-ENOSYS`；
-supercall / su / kstorage / sucompat 不经过它。
+- armv7 KPM 必须是 **armv7 版**（ELF32/EM_ARM）并带 `-mlong-calls` 编译；现成的
+  arm64 GKI KPM 不能加载。
+- `lkm/kpm/symbols.c` 的兼容符号表与 arm64 LKM 相同：`kf_*`、`compat_*`、
+  `hook_wrap`/`unhook`、`printk`/`kallsyms_*`/`pgtable_entry` 等可用；
+  `demo-syscallhook` 里 arm64 时代的名字（`inline_wrap_syscalln`、`fp_*`、
+  `tpidrprw_is_current`）未在 LKM 兼容表里，需按 LKM 的命名改（`hook_syscalln` 等）。
+- `kp_kpm_stub.c` 是 KPM 未移植时的历史占位，**不再参与链接**。

@@ -1,18 +1,15 @@
-// KernelPatch LKM -- armv7 build: KPM loader stubs.
+// KernelPatch LKM -- armv7 build: KPM loader stubs (HISTORICAL, NOT COMPILED).
 //
-// lkm/kpm/ is excluded from the armv7 link because its relocation engine is written
-// against the AArch64 relocation types (R_AARCH64_ABS64, R_AARCH64_PREL32,
-// R_AARCH64_MOVW_*). Porting it to R_ARM_* is a separate piece of work and the
-// jailbreak path does not need it: supercall, su, kstorage and the sucompat hooks
-// are all implemented in lkm/supercall and lkm/hook, which do build for armv7.
+// This file was the armv7 placeholder while lkm/kpm/ (the KPM loader) was
+// excluded from the arm32 link: its relocation engine was AArch64-only, so
+// these stubs made every KPM supercall answer -ENOSYS instead of failing the
+// module load.
 //
-// These stubs keep the dispatcher linkable and make the unsupported feature report
-// itself honestly (-ENOSYS) instead of failing the whole module load. The manager
-// already treats -ENOSYS from a KPM supercall as "this kernel cannot load KPMs".
-//
-// kp_kpm_init() returns -ENOSYS rather than 0 so the log line in core/init.c says
-// exactly what is going on: "kpm loader init failed: -38 (KPM supercalls will return
-// -ENOSYS)".
+// The arm32 KPM loader is now ported (ELF32/SHT_REL applier in lkm/kpm/relo.c,
+// EM_ARM + armv7 memory/icache handling in lkm/kpm/module.c, pgtable_entry and
+// the compat symbol table in lkm/kpm/symbols.c), and link-lkm.sh compiles
+// lkm/kpm/*.c instead of this file. Keep it only as a reference for what the
+// unsupported-feature behaviour used to be -- do not add it back to the link.
 
 #include <linux/types.h>
 #include <linux/uaccess.h>
